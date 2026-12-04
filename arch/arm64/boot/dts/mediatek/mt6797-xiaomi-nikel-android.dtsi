@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * What Android needs on top of the board, wherever it is installed: its
+ * kernel parameters, a larger pool for the scanout buffers (every buffer the
+ * compositor shows is contiguous) and a pmsg zone, which keeps Android's own
+ * log over a reset.
+ */
+
+/ {
+	/*
+	 * Appended to LK's command line by the kernel (ARM64_BUILTIN_DTB_OVERRIDE).
+	 * LK cannot carry them: from a partition it passes 99 characters of the
+	 * boot image's command line, and a long one sent by fastboot overruns its
+	 * buffer. The same list as the LineageOS device configuration's
+	 * BOARD_KERNEL_CMDLINE.
+	 */
+	chosen {
+		bootargs = "firmware_class.path=/vendor/firmware/ log_buf_len=4M loop.max_part=7 printk.devkmsg=on rw vt.global_cursor_default=0 androidboot.init_fatal_reboot_target=recovery androidboot.boot_devices=11240000.mmc androidboot.fstab_suffix=nikel androidboot.selinux=permissive androidboot.verifiedbootstate=orange console=tty0 loglevel=4 maxcpus=10 cpuidle.off=1 mem_sleep_default=deep panic=10";
+	};
+
+	reserved-memory {
+		/*
+		 * Every window buffer that is to reach a display plane has to
+		 * come from here (8 MiB each at 1080x1920; no IOMMU for the
+		 * display). With 256 MiB the pool ran dry with a handful of
+		 * apps: the allocator then hands out ordinary GPU memory, the
+		 * display driver cannot import it and those layers are composed
+		 * by the GPU (shade and drawer: 10-30 % janky frames). The pool
+		 * is reusable for movable pages, so the size costs little.
+		 */
+		linux,cma {
+			size = <0 0x30000000>;
+		};
+
+		ramoops@44410000 {
+			pmsg-size = <0x20000>;
+		};
+	};
+};

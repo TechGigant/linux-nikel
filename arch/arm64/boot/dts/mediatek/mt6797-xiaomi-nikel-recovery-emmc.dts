@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * nikel for the recovery and the installer of an eMMC installation: these
+ * also write the images. Everything not named stays read-only: the IMEI and
+ * calibration partitions, the lock state, the bootloaders, the modem and
+ * coprocessor images, the partition table and the boot areas.
+ */
+#include "mt6797-xiaomi-nikel.dts"
+
+/ {
+	/*
+	 * From the recovery partition LK passes only the first 99 characters of
+	 * the image's command line, so the recovery's parameters live here, as
+	 * Android's do in its own variant. Eight cores: the A72 pair stays off.
+	 */
+	chosen {
+		bootargs = "firmware_class.path=/vendor/firmware/ log_buf_len=4M loop.max_part=7 printk.devkmsg=on rw vt.global_cursor_default=0 androidboot.init_fatal_reboot_target=recovery androidboot.boot_devices=11230000.mmc androidboot.super_partition=system androidboot.fstab_suffix=nikel androidboot.selinux=permissive androidboot.verifiedbootstate=orange console=tty0 loglevel=4 maxcpus=8 nr_cpus=8 mt6797_big_cluster.auto_online=0 cpuidle.off=1 mem_sleep_default=deep panic=10";
+	};
+
+	reserved-memory {
+		ramoops@44410000 {
+			pmsg-size = <0x20000>;
+		};
+	};
+};
+
+&mmc0 {
+	/*
+	 * HS200 for now: the HS400 timing of mainline differs from stock's
+	 * and has seen one write test on one unit. Writes are limited by the
+	 * card either way.
+	 */
+	/delete-property/ mmc-hs400-1_8v;
+	xiaomi,nikel-writable-partitions = "boot", "recovery", "system", "cust",
+					   "cache", "metadata", "userdata", "para";
+};

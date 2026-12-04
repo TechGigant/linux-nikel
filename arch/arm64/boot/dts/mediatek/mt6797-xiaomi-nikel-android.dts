@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * nikel for Android on the SD card: no eMMC.
+ */
+#include "mt6797-xiaomi-nikel-noemmc.dts"
+#include "mt6797-xiaomi-nikel-android.dtsi"

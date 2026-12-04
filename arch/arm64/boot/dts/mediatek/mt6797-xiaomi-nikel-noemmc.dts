@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * nikel without its eMMC: for systems that run from the SD card (a recovery,
+ * Android) and must not be able to touch the eMMC, which holds the stock
+ * system, the IMEI and the calibration data. With the controller disabled
+ * there is no block device to write to.
+ */
+#include "mt6797-xiaomi-nikel.dts"
+
+&mmc0 {
+	status = "disabled";
+};

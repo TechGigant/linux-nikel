@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * nikel for testing eMMC writes: only the expendable "cache" partition may
+ * be written. HS200 as in the variants for an eMMC installation; delete the
+ * line below to soak HS400.
+ */
+#include "mt6797-xiaomi-nikel.dts"
+
+&mmc0 {
+	/delete-property/ mmc-hs400-1_8v;
+	xiaomi,nikel-writable-partitions = "cache";
+};

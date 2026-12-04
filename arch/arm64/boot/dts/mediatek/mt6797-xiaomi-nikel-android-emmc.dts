@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * nikel for Android installed on the eMMC. The running system may write its
+ * data partitions only; the images (boot, recovery, the dynamic partitions in
+ * "system") are written by the recovery, which has its own variant.
+ */
+#include "mt6797-xiaomi-nikel.dts"
+#include "mt6797-xiaomi-nikel-android.dtsi"
+
+/ {
+	chosen {
+		bootargs = "firmware_class.path=/vendor/firmware/ log_buf_len=4M loop.max_part=7 printk.devkmsg=on rw vt.global_cursor_default=0 androidboot.init_fatal_reboot_target=recovery androidboot.boot_devices=11230000.mmc androidboot.super_partition=system androidboot.fstab_suffix=nikel androidboot.selinux=permissive androidboot.verifiedbootstate=orange console=tty0 loglevel=4 maxcpus=10 cpuidle.off=1 mem_sleep_default=deep panic=10";
+	};
+};
+
+&mmc0 {
+	/*
+	 * HS200 for now: the HS400 timing of mainline differs from stock's
+	 * and has seen one write test on one unit. Writes are limited by the
+	 * card either way.
+	 */
+	/delete-property/ mmc-hs400-1_8v;
+	/* "para" is Android's misc (the bootloader's message block) */
+	xiaomi,nikel-writable-partitions = "userdata", "cache", "metadata", "para";
+};
