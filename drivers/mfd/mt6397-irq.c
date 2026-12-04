@@ -14,6 +14,7 @@
 #include <linux/mfd/mt6328/core.h>
 #include <linux/mfd/mt6328/registers.h>
 #include <linux/mfd/mt6331/core.h>
+#include <linux/mfd/mt6351/registers.h>
 #include <linux/mfd/mt6331/registers.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/mfd/mt6397/registers.h>
@@ -196,6 +197,16 @@ int mt6397_irq_init(struct mt6397_chip *chip)
 		chip->int_status[0] = MT6331_INT_STATUS_CON0;
 		chip->int_status[1] = MT6331_INT_STATUS_CON1;
 		break;
+	case MT6351_CHIP_ID:
+		chip->int_con[0] = MT6351_INT_CON0;
+		chip->int_con[1] = MT6351_INT_CON1;
+		chip->int_con[2] = MT6351_INT_CON2;
+		chip->int_status[0] = MT6351_INT_STATUS0;
+		chip->int_status[1] = MT6351_INT_STATUS1;
+		chip->int_status[2] = MT6351_INT_STATUS2;
+		/* Fuel gauge and charger sources of the fourth bank stay off */
+		regmap_write(chip->regmap, MT6351_INT_CON3, 0x0);
+		break;
 	case MT6391_CHIP_ID:
 	case MT6397_CHIP_ID:
 		chip->int_con[0] = MT6397_INT_CON0;
@@ -216,7 +227,8 @@ int mt6397_irq_init(struct mt6397_chip *chip)
 		regmap_write(chip->regmap, chip->int_con[2], 0x0);
 
 	chip->pm_nb.notifier_call = mt6397_irq_pm_notifier;
-	chip->irq_domain = irq_domain_create_linear(dev_fwnode(chip->dev), MT6397_IRQ_NR,
+	chip->irq_domain = irq_domain_create_linear(dev_fwnode(chip->dev),
+						    chip->int_con[2] ? 48 : MT6397_IRQ_NR,
 						    &mt6397_irq_domain_ops, chip);
 	if (!chip->irq_domain) {
 		dev_err(chip->dev, "could not create irq domain\n");

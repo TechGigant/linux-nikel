@@ -530,7 +530,14 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	watchdog_init_timeout(&mtk_wdt->wdt_dev, timeout, dev);
 	watchdog_set_nowayout(&mtk_wdt->wdt_dev, nowayout);
-	watchdog_set_restart_priority(&mtk_wdt->wdt_dev, 128);
+	/*
+	 * LOCAL: PSCI SYSTEM_RESET (priority 129) hangs in the vendor firmware
+	 * of MT6797 phones, so the watchdog has to win there.
+	 */
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt6797-wdt"))
+		watchdog_set_restart_priority(&mtk_wdt->wdt_dev, 192);
+	else
+		watchdog_set_restart_priority(&mtk_wdt->wdt_dev, 128);
 
 	watchdog_set_drvdata(&mtk_wdt->wdt_dev, mtk_wdt);
 

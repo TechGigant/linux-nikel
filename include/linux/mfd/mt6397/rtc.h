@@ -72,6 +72,8 @@
 
 struct mtk_rtc_data {
 	u32                     wrtgr;
+	/* Year 0 of the hardware counter, as years since 1900; 0 = raw tm_year */
+	u32                     year_base;
 };
 
 struct mt6397_rtc {
