@@ -42,6 +42,7 @@
 #define TE_RDY_INT_FLAG			BIT(2)
 #define VM_DONE_INT_FLAG		BIT(3)
 #define EXT_TE_RDY_INT_FLAG		BIT(4)
+#define VM_CMD_DONE_INT_FLAG		BIT(5)
 #define DSI_BUSY			BIT(31)
 
 #define DSI_CON_CTRL		0x10
@@ -142,6 +143,12 @@
 /* DSI_VM_CMD_CON */
 #define VM_CMD_EN			BIT(0)
 #define TS_VFP_EN			BIT(5)
+#define VM_CMD_DATA_ID			GENMASK(15, 8)
+#define VM_CMD_DATA_0			GENMASK(23, 16)
+#define VM_CMD_DATA_1			GENMASK(31, 24)
+
+/* DSI_START */
+#define VM_CMD_START			BIT(16)
 
 /* DSI_SHADOW_DEBUG */
 #define FORCE_COMMIT			BIT(0)
@@ -194,6 +201,8 @@ struct mtk_dsi_driver_data {
 	bool has_size_ctl;
 	bool cmdq_long_packet_ctl;
 	bool support_per_frame_lp;
+	/* Short writes go out in the vertical blanking, video keeps running */
+	bool vm_cmd_in_video;
 };
 
 struct mtk_dsi {
@@ -737,6 +746,15 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
 
 	mtk_dsi_reset_engine(dsi);
+
+	/*
+	 * A bootloader that leaves the display running leaves the host in
+	 * video mode; the first command transfer would then wait for a video
+	 * mode interrupt that never comes.
+	 */
+	mtk_dsi_stop(dsi);
+	mtk_dsi_set_cmd_mode(dsi);
+
 	mtk_dsi_phy_timconfig(dsi);
 
 	mtk_dsi_ps_control(dsi, true);
@@ -972,6 +990,28 @@ static int mtk_dsi_bind(struct device *dev, struct device *master, void *data)
 	if (ret)
 		return ret;
 
+	/*
+	 * A bootloader may have left a video stream running. Its starts of
+	 * frame would run the display path while that is taken apart and set
+	 * up again, and the stream ends in the middle of a frame when this
+	 * host is powered on; now and then that leaves every block of the
+	 * path waiting for the next one for good. Stop the stream before any
+	 * of that: nothing flows until this driver starts its own.
+	 */
+	if (!clk_prepare_enable(dsi->engine_clk)) {
+		if (!clk_prepare_enable(dsi->digital_clk)) {
+			if (readl(dsi->regs + DSI_START) ||
+			    readl(dsi->regs + DSI_MODE_CTRL) != CMD_MODE) {
+				mtk_dsi_set_cmd_mode(dsi);
+				mtk_dsi_stop(dsi);
+				/* More than one frame, for the path to drain */
+				msleep(40);
+			}
+			clk_disable_unprepare(dsi->digital_clk);
+		}
+		clk_disable_unprepare(dsi->engine_clk);
+	}
+
 	return device_reset_optional(dev);
 }
 
@@ -1126,6 +1166,51 @@ static ssize_t mtk_dsi_host_send_cmd(struct mtk_dsi *dsi,
 		return 0;
 }
 
+/*
+ * Send a short write as a "video mode command": the engine inserts it in the
+ * vertical front porch of the running stream. The usual path stops the
+ * stream and restarts it, which the panel shows as a few corrupted frames.
+ */
+static bool mtk_dsi_msg_fits_vm_cmd(const struct mipi_dsi_msg *msg)
+{
+	switch (msg->type) {
+	case MIPI_DSI_DCS_SHORT_WRITE:
+	case MIPI_DSI_GENERIC_SHORT_WRITE_1_PARAM:
+		return msg->tx_len == 1;
+	case MIPI_DSI_DCS_SHORT_WRITE_PARAM:
+	case MIPI_DSI_GENERIC_SHORT_WRITE_2_PARAM:
+		return msg->tx_len == 2;
+	default:
+		return false;
+	}
+}
+
+static int mtk_dsi_send_vm_cmd(struct mtk_dsi *dsi,
+			       const struct mipi_dsi_msg *msg)
+{
+	u32 reg = dsi->driver_data->reg_vm_cmd_off;
+	const u8 *tx = msg->tx_buf;
+	u32 con, val;
+	int ret;
+
+	con = VM_CMD_EN | TS_VFP_EN |
+	      FIELD_PREP(VM_CMD_DATA_ID, msg->type) |
+	      FIELD_PREP(VM_CMD_DATA_0, tx[0]) |
+	      FIELD_PREP(VM_CMD_DATA_1, msg->tx_len > 1 ? tx[1] : 0);
+	writel(con, dsi->regs + reg);
+
+	mtk_dsi_mask(dsi, DSI_INTSTA, VM_CMD_DONE_INT_FLAG, 0);
+	mtk_dsi_mask(dsi, DSI_START, VM_CMD_START, 0);
+	mtk_dsi_mask(dsi, DSI_START, VM_CMD_START, VM_CMD_START);
+
+	/* Not an enabled interrupt: the handler cannot wait for !BUSY here */
+	ret = readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
+				 val & VM_CMD_DONE_INT_FLAG, 500, 100000);
+	mtk_dsi_mask(dsi, DSI_START, VM_CMD_START, 0);
+
+	return ret;
+}
+
 static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 				     const struct mipi_dsi_msg *msg)
 {
@@ -1138,7 +1223,24 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	u32 dsi_mode;
 	int ret, i;
 
+	/*
+	 * A transfer with the host powered down cannot work, and it would
+	 * mark the lanes as ready so that the next power-up skips their
+	 * setup (seen with a DCS backlight written while the output is off).
+	 */
+	if (dsi->refcount == 0)
+		return -ENODEV;
+
 	dsi_mode = readl(dsi->regs + DSI_MODE_CTRL);
+	if ((dsi_mode & MODE) && dsi->driver_data->vm_cmd_in_video &&
+	    mtk_dsi_msg_fits_vm_cmd(msg)) {
+		ret = mtk_dsi_send_vm_cmd(dsi, msg);
+		if (!ret)
+			return msg->tx_len;
+		dev_warn_ratelimited(dsi->dev,
+				     "video mode command timed out, stopping the stream\n");
+	}
+
 	if (dsi_mode & MODE) {
 		mtk_dsi_stop(dsi);
 		ret = mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
@@ -1185,7 +1287,7 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 	if (recv_cnt)
 		memcpy(msg->rx_buf, src_addr, recv_cnt);
 
-	drm_info(drm, "dsi get %zd byte data from the panel address(0x%x)\n",
+	drm_dbg(drm, "dsi get %zd byte data from the panel address(0x%x)\n",
 		 recv_cnt, *((u8 *)(msg->tx_buf)));
 
 restore_dsi_mode:
@@ -1255,6 +1357,14 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to register DSI host\n");
 
+	/*
+	 * A bootloader that leaves the display running may have interrupt
+	 * sources enabled that the handler does not acknowledge; with the
+	 * line unmasked they would fire forever. They are enabled again when
+	 * the host powers on.
+	 */
+	writel(0, dsi->regs + DSI_INTEN);
+
 	ret = devm_request_irq(&pdev->dev, irq_num, mtk_dsi_irq,
 			       IRQF_TRIGGER_NONE, dev_name(&pdev->dev), dsi);
 	if (ret) {
@@ -1280,6 +1390,13 @@ static const struct mtk_dsi_driver_data mt8173_dsi_driver_data = {
 	.reg_cmdq_off = 0x200,
 	.reg_vm_cmd_off = 0x130,
 	.reg_shadow_dbg_off = 0x190
+};
+
+static const struct mtk_dsi_driver_data mt6797_dsi_driver_data = {
+	.reg_cmdq_off = 0x200,
+	.reg_vm_cmd_off = 0x130,
+	.reg_shadow_dbg_off = 0x190,
+	.vm_cmd_in_video = true,
 };
 
 static const struct mtk_dsi_driver_data mt2701_dsi_driver_data = {
@@ -1316,6 +1433,7 @@ static const struct mtk_dsi_driver_data mt8188_dsi_driver_data = {
 
 static const struct of_device_id mtk_dsi_of_match[] = {
 	{ .compatible = "mediatek,mt2701-dsi", .data = &mt2701_dsi_driver_data },
+	{ .compatible = "mediatek,mt6797-dsi", .data = &mt6797_dsi_driver_data },
 	{ .compatible = "mediatek,mt8167-dsi", .data = &mt2701_dsi_driver_data },
 	{ .compatible = "mediatek,mt8173-dsi", .data = &mt8173_dsi_driver_data },
 	{ .compatible = "mediatek,mt8183-dsi", .data = &mt8183_dsi_driver_data },

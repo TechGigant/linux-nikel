@@ -20,6 +20,7 @@
 #define AAL_EN						BIT(0)
 #define DISP_AAL_CFG				0x0020
 #define AAL_RELAY_MODE					BIT(0)
+#define AAL_STALL_CG_OFF					BIT(4)
 #define AAL_GAMMA_LUT_EN				BIT(1)
 #define DISP_AAL_SIZE				0x0030
 #define DISP_AAL_SIZE_HSIZE				GENMASK(28, 16)
@@ -34,6 +35,8 @@
 
 struct mtk_disp_aal_data {
 	bool has_gamma;
+	/* Written to DISP_AAL_CFG with the size, if not zero */
+	u32 cfg;
 };
 
  /**
@@ -76,6 +79,9 @@ void mtk_aal_config(struct device *dev, unsigned int w,
 
 	mtk_ddp_write(cmdq_pkt, sz, &aal->cmdq_reg, aal->regs, DISP_AAL_SIZE);
 	mtk_ddp_write(cmdq_pkt, sz, &aal->cmdq_reg, aal->regs, DISP_AAL_OUTPUT_SIZE);
+	if (aal->data && aal->data->cfg)
+		mtk_ddp_write(cmdq_pkt, aal->data->cfg, &aal->cmdq_reg, aal->regs,
+			      DISP_AAL_CFG);
 }
 
 /**
@@ -205,11 +211,20 @@ static void mtk_disp_aal_remove(struct platform_device *pdev)
 	component_del(&pdev->dev, &mtk_disp_aal_component_ops);
 }
 
+/*
+ * Pass-through; without the stall clock gating switched off the whole
+ * path stops after a few frames.
+ */
+static const struct mtk_disp_aal_data mt6797_aal_driver_data = {
+	.cfg = AAL_RELAY_MODE | AAL_STALL_CG_OFF,
+};
+
 static const struct mtk_disp_aal_data mt8173_aal_driver_data = {
 	.has_gamma = true,
 };
 
 static const struct of_device_id mtk_disp_aal_driver_dt_match[] = {
+	{ .compatible = "mediatek,mt6797-disp-aal", .data = &mt6797_aal_driver_data },
 	{ .compatible = "mediatek,mt8173-disp-aal", .data = &mt8173_aal_driver_data },
 	{ .compatible = "mediatek,mt8183-disp-aal" },
 	{ /* sentinel */ }

@@ -39,6 +39,13 @@
 #define OVL_PITCH_MSB_2ND_SUBBUF			BIT(16)
 #define DISP_REG_OVL_PITCH(n)			(0x0044 + 0x20 * (n))
 #define OVL_CONST_BLEND					BIT(28)
+/*
+ * Surface blending (bits 31:16 of the pitch register, MT6797): enable, then a
+ * factor for the layer below and one for this layer, each given twice, with
+ * 0 = one, 1 = source alpha, 2 = one minus source alpha. Premultiplied
+ * content is "this layer times one plus the layer below times one minus alpha".
+ */
+#define OVL_PITCH_SUR_ALFA_PREMULTI			(0x80a0 << 16)
 #define DISP_REG_OVL_RDMA_CTRL(n)		(0x00c0 + 0x20 * (n))
 #define DISP_REG_OVL_RDMA_GMC(n)		(0x00c8 + 0x20 * (n))
 #define DISP_REG_OVL_ADDR_MT2701		0x0040
@@ -147,6 +154,7 @@ struct mtk_disp_ovl_data {
 	bool smi_id_en;
 	bool supports_afbc;
 	const u32 blend_modes;
+	bool premulti_by_surface_blend;
 	const u32 *formats;
 	size_t num_formats;
 	bool supports_clrfmt_ext;
@@ -419,7 +427,8 @@ static unsigned int mtk_ovl_fmt_convert(struct mtk_disp_ovl *ovl,
 	 * will get an error return from drm_plane_create_blend_mode_property() and
 	 * state->base.pixel_blend_mode should not be used.
 	 */
-	if (ovl->data->blend_modes & BIT(DRM_MODE_BLEND_PREMULTI))
+	if ((ovl->data->blend_modes & BIT(DRM_MODE_BLEND_PREMULTI)) &&
+	    !ovl->data->premulti_by_surface_blend)
 		blend_mode = state->base.pixel_blend_mode;
 
 	switch (fmt) {
@@ -513,7 +522,7 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 
 	con = mtk_ovl_fmt_convert(ovl, state);
 	if (state->base.fb) {
-		con |= state->base.alpha & OVL_CON_ALPHA;
+		con |= (state->base.alpha >> 8) & OVL_CON_ALPHA;
 
 		/*
 		 * For blend_modes supported SoCs, always enable alpha blending.
@@ -530,6 +539,9 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 		 */
 		if (blend_mode == DRM_MODE_BLEND_PIXEL_NONE || !state->base.fb->format->has_alpha)
 			ignore_pixel_alpha = OVL_CONST_BLEND;
+		else if (ovl->data->premulti_by_surface_blend &&
+			 blend_mode == DRM_MODE_BLEND_PREMULTI)
+			ignore_pixel_alpha = OVL_PITCH_SUR_ALFA_PREMULTI;
 	}
 
 	/*
@@ -681,6 +693,34 @@ static const struct mtk_disp_ovl_data mt8167_ovl_driver_data = {
 	.num_formats = ARRAY_SIZE(mt8173_formats),
 };
 
+static const struct mtk_disp_ovl_data mt6797_ovl_driver_data = {
+	.addr = DISP_REG_OVL_ADDR_MT8173,
+	.gmc_bits = 8,
+	.layer_nr = 4,
+	.fmt_rgb565_is_0 = true,
+	.smi_id_en = true,
+	.formats = mt8173_formats,
+	.num_formats = ARRAY_SIZE(mt8173_formats),
+	.blend_modes = BIT(DRM_MODE_BLEND_PREMULTI) |
+		       BIT(DRM_MODE_BLEND_COVERAGE) |
+		       BIT(DRM_MODE_BLEND_PIXEL_NONE),
+	.premulti_by_surface_blend = true,
+};
+
+static const struct mtk_disp_ovl_data mt6797_ovl_2l_driver_data = {
+	.addr = DISP_REG_OVL_ADDR_MT8173,
+	.gmc_bits = 8,
+	.layer_nr = 2,
+	.fmt_rgb565_is_0 = true,
+	.smi_id_en = true,
+	.formats = mt8173_formats,
+	.num_formats = ARRAY_SIZE(mt8173_formats),
+	.blend_modes = BIT(DRM_MODE_BLEND_PREMULTI) |
+		       BIT(DRM_MODE_BLEND_COVERAGE) |
+		       BIT(DRM_MODE_BLEND_PIXEL_NONE),
+	.premulti_by_surface_blend = true,
+};
+
 static const struct mtk_disp_ovl_data mt8173_ovl_driver_data = {
 	.addr = DISP_REG_OVL_ADDR_MT8173,
 	.gmc_bits = 8,
@@ -758,6 +798,10 @@ static const struct of_device_id mtk_disp_ovl_driver_dt_match[] = {
 	  .data = &mt8173_ovl_driver_data},
 	{ .compatible = "mediatek,mt8183-disp-ovl",
 	  .data = &mt8183_ovl_driver_data},
+	{ .compatible = "mediatek,mt6797-disp-ovl",
+	  .data = &mt6797_ovl_driver_data},
+	{ .compatible = "mediatek,mt6797-disp-ovl-2l",
+	  .data = &mt6797_ovl_2l_driver_data},
 	{ .compatible = "mediatek,mt8183-disp-ovl-2l",
 	  .data = &mt8183_ovl_2l_driver_data},
 	{ .compatible = "mediatek,mt8192-disp-ovl",

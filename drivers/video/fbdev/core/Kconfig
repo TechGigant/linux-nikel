@@ -10,6 +10,14 @@ config FB_CORE
 config FB_NOTIFY
 	bool
 
+config FB_KEEP_BOOT_SPLASH
+	bool "LOCAL: keep the bootloader's picture during a quiet boot"
+	depends on FB_CORE && FRAMEBUFFER_CONSOLE && OF
+	help
+	  With "keepsplash" on the command line, copy what the bootloader
+	  left in the device tree's simple-framebuffer into the first real
+	  framebuffer, quieten the console and keep it from drawing over it.
+
 config FB_DEVICE
 	bool "Provide legacy /dev/fb* device"
 	depends on FB_CORE

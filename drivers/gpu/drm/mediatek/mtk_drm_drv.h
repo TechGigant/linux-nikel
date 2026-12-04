@@ -44,6 +44,13 @@ struct mtk_mmsys_driver_data {
 	unsigned int num_conn_routes;
 
 	bool shadow_register;
+	/*
+	 * No shadow registers and no command queue: plane updates are written
+	 * from the frame interrupt, inside the vertical blanking. Until the
+	 * first frame interrupt after the CRTC was enabled they are written at
+	 * once, because the first component only raises it once it runs.
+	 */
+	bool first_config_direct;
 	unsigned int mmsys_id;
 	unsigned int mmsys_dev_num;
 

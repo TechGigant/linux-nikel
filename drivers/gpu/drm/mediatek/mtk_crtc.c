@@ -4,6 +4,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/mailbox_controller.h>
 #include <linux/of.h>
@@ -68,6 +69,8 @@ struct mtk_crtc {
 	/* lock for display hardware access */
 	struct mutex			hw_lock;
 	bool				config_updating;
+	/* a frame interrupt arrived since the CRTC was enabled */
+	bool				frame_irq_seen;
 	/* lock for config_updating to cmd buffer */
 	spinlock_t			config_lock;
 
@@ -387,6 +390,25 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		goto err_mutex_unprepare;
 	}
 
+	/*
+	 * A bootloader may have left the path running, with its mutex still
+	 * passing every start of frame of a video stream that goes on until
+	 * the DSI host is set up again. Take the frame starts away first:
+	 * a frame that begins while the blocks below are configured one by
+	 * one can leave the path stuck for good (seen on about one boot in
+	 * twelve: the first overlay never completes a frame). Then stop the
+	 * blocks and let a memory burst in flight end before mmsys resets
+	 * them.
+	 */
+	mtk_mutex_disable(mtk_crtc->mutex);
+	/*
+	 * Not the output at the end of the path: it has not been started
+	 * yet, and stopping it would unbalance its power reference count.
+	 */
+	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++)
+		mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
+	usleep_range(2000, 3000);
+
 	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
 		if (!mtk_ddp_comp_connect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
 					  mtk_crtc->ddp_comp[i + 1]->id))
@@ -399,7 +421,6 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	}
 	if (!mtk_ddp_comp_add(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
 		mtk_mutex_add_comp(mtk_crtc->mutex, mtk_crtc->ddp_comp[i]->id);
-	mtk_mutex_enable(mtk_crtc->mutex);
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
@@ -427,6 +448,9 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 			mtk_ddp_comp_layer_config(comp, local_layer,
 						  plane_state, NULL);
 	}
+
+	/* Frame starts only reach a path that is configured as a whole */
+	mtk_mutex_enable(mtk_crtc->mutex);
 
 	return 0;
 
@@ -593,7 +617,13 @@ static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
 	if (pending_async_planes)
 		mtk_crtc->pending_async_planes = true;
 
-	if (priv->data->shadow_register) {
+	/*
+	 * Without an event nobody holds a vblank reference, so the frame
+	 * interrupt may be off: such updates are written at once as well.
+	 */
+	if (priv->data->shadow_register ||
+	    (priv->data->first_config_direct &&
+	     (!mtk_crtc->frame_irq_seen || !needs_vblank))) {
 		mtk_mutex_acquire(mtk_crtc->mutex);
 		mtk_crtc_ddp_config(crtc, NULL);
 		mtk_mutex_release(mtk_crtc->mutex);
@@ -647,15 +677,28 @@ static void mtk_crtc_ddp_irq(void *data)
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_drm_private *priv = crtc->dev->dev_private;
 
+	bool config = !priv->data->shadow_register;
+
+	/*
+	 * A commit that is still collecting its planes must not be applied in
+	 * part: it waits for the next frame, and so does its event (see
+	 * mtk_drm_finish_page_flip()).
+	 */
+	if (priv->data->first_config_direct) {
+		mtk_crtc->frame_irq_seen = true;
+		if (READ_ONCE(mtk_crtc->config_updating))
+			config = false;
+	}
+
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	struct drm_device *dev = mtk_crtc->base.dev;
-	if (!priv->data->shadow_register && !mtk_crtc->cmdq_client.chan)
+	if (config && !mtk_crtc->cmdq_client.chan)
 		mtk_crtc_ddp_config(crtc, NULL);
 	else if (mtk_crtc->cmdq_vblank_cnt > 0 && --mtk_crtc->cmdq_vblank_cnt == 0)
 		drm_err(dev, "mtk_crtc %d CMDQ execute command timeout!\n",
 			drm_crtc_index(&mtk_crtc->base));
 #else
-	if (!priv->data->shadow_register)
+	if (config)
 		mtk_crtc_ddp_config(crtc, NULL);
 #endif
 	mtk_drm_finish_page_flip(mtk_crtc);
@@ -811,6 +854,8 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	drm_dbg_driver(dev, "%s %d\n", __func__, crtc->base.id);
 	if (!mtk_crtc->enabled)
 		return;
+
+	mtk_crtc->frame_irq_seen = false;
 
 	/* Set all pending plane state to disabled */
 	for (i = 0; i < mtk_crtc->layer_nr; i++) {

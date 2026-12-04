@@ -6,6 +6,8 @@
 #include <drm/drm_fourcc.h>
 
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
+#include <linux/iopoll.h>
 #include <linux/component.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -29,6 +31,9 @@
 #define DISP_REG_RDMA_GLOBAL_CON		0x0010
 #define RDMA_ENGINE_EN					BIT(0)
 #define RDMA_MODE_MEMORY				BIT(1)
+#define RDMA_SOFT_RESET					BIT(4)
+#define RDMA_RESET_STATE				GENMASK(10, 8)
+#define RDMA_RESET_STATE_IDLE				BIT(8)
 #define DISP_REG_RDMA_SIZE_CON_0		0x0014
 #define RDMA_MATRIX_ENABLE				BIT(17)
 #define RDMA_MATRIX_INT_MTX_SEL				GENMASK(23, 20)
@@ -53,6 +58,9 @@
 #define DISP_RDMA_MEM_START_ADDR		0x0f00
 
 #define RDMA_MEM_GMC				0x40402020
+
+/* Room for the widest line the engine handles, 4 bytes per pixel */
+#define RDMA_BLANK_LINE_SIZE			SZ_32K
 
 static const u32 mt8173_formats[] = {
 	DRM_FORMAT_XRGB8888,
@@ -80,6 +88,11 @@ struct mtk_disp_rdma_data {
  */
 struct mtk_disp_rdma {
 	struct clk			*clk;
+	/* Bus clocks of the memory path, where no SMI driver holds them */
+	struct clk_bulk_data		*bus_clks;
+	/* One line of zeroes, shown while the plane has no buffer */
+	dma_addr_t			blank_addr;
+	int				num_bus_clks;
 	void __iomem			*regs;
 	struct cmdq_client_reg		cmdq_reg;
 	const struct mtk_disp_rdma_data	*data;
@@ -159,8 +172,35 @@ size_t mtk_rdma_get_num_formats(struct device *dev)
 int mtk_rdma_clk_enable(struct device *dev)
 {
 	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+	u32 val;
+	int ret;
 
-	return clk_prepare_enable(rdma->clk);
+	ret = clk_bulk_prepare_enable(rdma->num_bus_clks, rdma->bus_clks);
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(rdma->clk);
+	if (ret) {
+		clk_bulk_disable_unprepare(rdma->num_bus_clks, rdma->bus_clks);
+		return ret;
+	}
+
+	/*
+	 * Start from a clean engine: a bootloader that leaves the display
+	 * running hands over an RDMA in the middle of its own path.
+	 */
+	val = readl(rdma->regs + DISP_REG_RDMA_GLOBAL_CON);
+	writel(val | RDMA_SOFT_RESET, rdma->regs + DISP_REG_RDMA_GLOBAL_CON);
+	readl_poll_timeout(rdma->regs + DISP_REG_RDMA_GLOBAL_CON, val,
+			   (val & RDMA_RESET_STATE) != RDMA_RESET_STATE_IDLE,
+			   10, 20000);
+	writel(val & ~RDMA_SOFT_RESET, rdma->regs + DISP_REG_RDMA_GLOBAL_CON);
+	if (readl_poll_timeout(rdma->regs + DISP_REG_RDMA_GLOBAL_CON, val,
+			       (val & RDMA_RESET_STATE) == RDMA_RESET_STATE_IDLE,
+			       10, 20000))
+		dev_warn(dev, "reset did not finish, GLOBAL_CON 0x%08x\n", val);
+
+	return 0;
 }
 
 void mtk_rdma_clk_disable(struct device *dev)
@@ -168,6 +208,7 @@ void mtk_rdma_clk_disable(struct device *dev)
 	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
 
 	clk_disable_unprepare(rdma->clk);
+	clk_bulk_disable_unprepare(rdma->num_bus_clks, rdma->bus_clks);
 }
 
 void mtk_rdma_start(struct device *dev)
@@ -266,6 +307,18 @@ void mtk_rdma_layer_config(struct device *dev, unsigned int idx,
 	unsigned int fmt = pending->format;
 	unsigned int con;
 
+	/*
+	 * Without a buffer scan out one black line over and over (pitch 0).
+	 * The engine has to keep producing frames: the CRTC can be on with
+	 * its plane off, and vblank events come from the frame interrupt.
+	 * There is no IOMMU in front to make address 0 harmless.
+	 */
+	if (!pending->enable) {
+		addr = rdma->blank_addr;
+		pitch = 0;
+		fmt = DRM_FORMAT_XRGB8888;
+	}
+
 	con = rdma_fmt_convert(rdma, fmt);
 	mtk_ddp_write_relaxed(cmdq_pkt, con, &rdma->cmdq_reg, rdma->regs, DISP_RDMA_MEM_CON);
 
@@ -328,6 +381,20 @@ static int mtk_disp_rdma_probe(struct platform_device *pdev)
 	if (IS_ERR(priv->clk))
 		return dev_err_probe(dev, PTR_ERR(priv->clk),
 				     "failed to get rdma clk\n");
+
+	if (!dmam_alloc_coherent(dev, RDMA_BLANK_LINE_SIZE, &priv->blank_addr,
+				 GFP_KERNEL))
+		return -ENOMEM;
+
+	/* Any further clocks are enabled along with the first one */
+	priv->num_bus_clks = devm_clk_bulk_get_all(dev, &priv->bus_clks);
+	if (priv->num_bus_clks < 0)
+		return dev_err_probe(dev, priv->num_bus_clks,
+				     "failed to get the bus clocks\n");
+	if (priv->num_bus_clks) {
+		priv->bus_clks++;
+		priv->num_bus_clks--;
+	}
 
 	priv->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(priv->regs))

@@ -528,15 +528,39 @@ static int panfrost_device_runtime_resume(struct device *dev)
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
 	int ret;
 
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_VREG_OFF)) {
+		/*
+		 * The supply is held either by this driver or, with an OPP
+		 * table, by the OPP core.
+		 */
+		if (pfdev->regulators) {
+			ret = regulator_bulk_enable(pfdev->comp->num_supplies,
+						    pfdev->regulators);
+			if (ret)
+				return ret;
+		}
+
+		if (pfdev->pfdevfreq.opp_of_table_added) {
+			unsigned long freq = pfdev->pfdevfreq.current_frequency;
+			struct dev_pm_opp *opp;
+
+			opp = dev_pm_opp_find_freq_ceil(dev, &freq);
+			if (!IS_ERR(opp)) {
+				dev_pm_opp_set_opp(dev, opp);
+				dev_pm_opp_put(opp);
+			}
+		}
+	}
+
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
 		ret = reset_control_deassert(pfdev->rstc);
 		if (ret)
-			return ret;
+			goto err_regulators;
 
 		ret = panfrost_clks_enable(pfdev, true);
 		if (ret) {
 			reset_control_assert(pfdev->rstc);
-			return ret;
+			goto err_regulators;
 		}
 	}
 
@@ -544,6 +568,13 @@ static int panfrost_device_runtime_resume(struct device *dev)
 	panfrost_devfreq_resume(pfdev);
 
 	return 0;
+
+err_regulators:
+	if ((pfdev->comp->pm_features & BIT(GPU_PM_RT_VREG_OFF)) &&
+	    pfdev->regulators)
+		regulator_bulk_disable(pfdev->comp->num_supplies,
+				       pfdev->regulators);
+	return ret;
 }
 
 static int panfrost_device_runtime_suspend(struct device *dev)
@@ -562,6 +593,14 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
 		panfrost_clks_disable(pfdev, true);
 		reset_control_assert(pfdev->rstc);
+	}
+
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_VREG_OFF)) {
+		if (pfdev->pfdevfreq.opp_of_table_added)
+			dev_pm_opp_set_opp(dev, NULL);
+		if (pfdev->regulators)
+			regulator_bulk_disable(pfdev->comp->num_supplies,
+					       pfdev->regulators);
 	}
 
 	return 0;

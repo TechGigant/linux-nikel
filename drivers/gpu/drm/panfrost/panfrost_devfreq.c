@@ -7,6 +7,7 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
+#include <linux/pm_runtime.h>
 
 #include <drm/drm_print.h>
 
@@ -43,6 +44,15 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 	err = dev_pm_opp_set_rate(dev, *freq);
 	if (!err)
 		pfdev->pfdevfreq.current_frequency = *freq;
+
+	/*
+	 * Setting an OPP makes the OPP core switch the supply on. If that
+	 * happened while the GPU is runtime suspended (a governor change or
+	 * a thermal limit), let go of it again.
+	 */
+	if ((pfdev->comp->pm_features & BIT(GPU_PM_RT_VREG_OFF)) &&
+	    pm_runtime_status_suspended(dev))
+		dev_pm_opp_set_opp(dev, NULL);
 
 	return err;
 }

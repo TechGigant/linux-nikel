@@ -641,7 +641,9 @@ config DRM_PANEL_NOVATEK_NT35532
 	select DRM_KMS_HELPER
 	help
 	  Say Y or M here if you want to enable support for Novatek
-	  NT35532-based 1080p video mode DSI panels.
+	  NT35532-based 1080p video mode DSI panels. The driver also
+	  handles the two Tianma NT35596 panels the Xiaomi Redmi Note 4
+	  (MediaTek) may have instead of its BOE NT35532 one.
 
 config DRM_PANEL_NOVATEK_NT35560
 	tristate "Novatek NT35560 DSI command mode panel"
