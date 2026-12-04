@@ -11,6 +11,7 @@
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/device.h>
 #include <linux/devfreq.h>
@@ -274,6 +275,29 @@ static int cpufreq_passive_unregister_notifier(struct devfreq *devfreq)
 	return 0;
 }
 
+static bool cpu_names_required_opps(struct device *cpu_dev)
+{
+	struct device_node *table, *opp;
+	bool ret = true;
+
+	table = of_parse_phandle(cpu_dev->of_node, "operating-points-v2", 0);
+	if (!table)
+		return true;
+	opp = of_get_next_available_child(table, NULL);
+	if (opp && !of_property_present(opp, "required-opps")) {
+		struct device_node *np;
+
+		/* Only where some table in the system does use them */
+		np = of_find_node_with_property(NULL, "required-opps");
+		ret = !np;
+		of_node_put(np);
+	}
+	of_node_put(opp);
+	of_node_put(table);
+
+	return ret;
+}
+
 static int cpufreq_passive_register_notifier(struct devfreq *devfreq)
 {
 	struct devfreq_passive_data *p_data
@@ -298,6 +322,28 @@ static int cpufreq_passive_register_notifier(struct devfreq *devfreq)
 	}
 
 	for_each_possible_cpu(cpu) {
+		/*
+		 * LOCAL: a CPU without operating points never gets a cpufreq
+		 * policy (the A72 pair of MT6797 runs at a fixed rate); waiting
+		 * for one would defer the parent's users for ever.
+		 */
+		cpu_dev = get_cpu_device(cpu);
+		if (cpu_dev && !of_property_present(cpu_dev->of_node,
+						    "operating-points-v2"))
+			continue;
+		/* ... and neither has one that is not running yet */
+		if (!cpu_online(cpu))
+			continue;
+		/*
+		 * LOCAL: where the other CPUs name the device's operating
+		 * points (required-opps), one that names none is not coupled
+		 * to the device (the A72 pair again, with its own supply).
+		 * Interpolating from its frequency would ask for rates that
+		 * are not in the device's table.
+		 */
+		if (cpu_dev && !cpu_names_required_opps(cpu_dev))
+			continue;
+
 		policy = cpufreq_cpu_get(cpu);
 		if (!policy) {
 			ret = -EPROBE_DEFER;

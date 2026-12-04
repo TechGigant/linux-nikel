@@ -939,6 +939,36 @@ config REGULATOR_MT6331
 	  This driver supports the control of different power rails of device
 	  through regulator interface
 
+config REGULATOR_RT5735
+	tristate "Richtek RT5735 step-down converter"
+	depends on I2C
+	select REGMAP
+	help
+	  Driver for the Richtek RT5735 buck, used as GPU supply on MediaTek
+	  MT6797 phones.
+
+config REGULATOR_MT6797_GPU_SRAM
+	tristate "MediaTek MT6797 GPU SRAM LDOs"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on MFD_SYSCON
+	help
+	  The LDO bank inside MT6797 that supplies the SRAM of the Mali GPU.
+
+config REGULATOR_MT6797_CPU_SRAM
+	tristate "MediaTek MT6797 CPU SRAM LDOs"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on MFD_SYSCON
+	help
+	  The LDO bank inside MT6797 that supplies the SRAM of the Cortex-A53
+	  clusters. Needed for CPU frequency scaling.
+
+config REGULATOR_MT6351
+	tristate "MediaTek MT6351 PMIC"
+	depends on MFD_MT6397
+	help
+	  Say y here to select this option to enable the power regulator of
+	  MediaTek MT6351 PMIC (LDOs only).
+
 config REGULATOR_MT6332
 	tristate "MediaTek MT6332 PMIC"
 	depends on MFD_MT6397

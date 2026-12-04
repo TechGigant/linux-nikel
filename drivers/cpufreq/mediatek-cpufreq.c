@@ -23,6 +23,7 @@ struct mtk_cpufreq_platform_data {
 	int sram_min_volt;
 	int sram_max_volt;
 	bool ccifreq_supported;
+	unsigned int transition_latency_ns;
 };
 
 /*
@@ -40,6 +41,8 @@ struct mtk_cpu_dvfs_info {
 	struct cpumask cpus;
 	struct device *cpu_dev;
 	struct device *cci_dev;
+	bool ccifreq_used;	/* LOCAL: per CPU, the A72 pair of MT6797 has its own supply */
+	bool proc_switched_elsewhere;	/* LOCAL: that supply is switched with the cluster */
 	struct regulator *proc_reg;
 	struct regulator *sram_reg;
 	struct clk *cpu_clk;
@@ -243,7 +246,7 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 	 * of max(target cpu voltage, booting voltage) to prevent high freqeuncy
 	 * low voltage crash.
 	 */
-	if (info->soc_data->ccifreq_supported && !is_ccifreq_ready(info))
+	if (info->ccifreq_used && !is_ccifreq_ready(info))
 		vproc = max(vproc, info->vproc_on_boot);
 
 	/*
@@ -298,6 +301,19 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 		if (ret) {
 			dev_err(cpu_dev,
 				"cpu%d: failed to scale down voltage!\n", policy->cpu);
+			/*
+			 * LOCAL: the supply request may already be below what
+			 * the old frequency needs. Put it back before going
+			 * back to that frequency.
+			 */
+			if (mtk_cpufreq_set_voltage(info, pre_vproc)) {
+				if (info->sram_reg)
+					regulator_set_voltage(info->sram_reg,
+							      info->soc_data->sram_max_volt,
+							      info->soc_data->sram_max_volt);
+				regulator_set_voltage(info->proc_reg, pre_vproc,
+						      info->soc_data->proc_max_volt);
+			}
 			clk_set_parent(cpu_clk, info->inter_clk);
 			clk_set_rate(armpll, pre_freq_hz);
 			clk_set_parent(cpu_clk, armpll);
@@ -394,7 +410,9 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
 	info->cpu_dev = cpu_dev;
 
 	info->ccifreq_bound = false;
-	if (info->soc_data->ccifreq_supported) {
+	info->ccifreq_used = info->soc_data->ccifreq_supported &&
+			     of_property_present(cpu_dev->of_node, "mediatek,cci");
+	if (info->ccifreq_used) {
 		info->cci_dev = of_get_cci(info->cpu_dev);
 		if (IS_ERR(info->cci_dev))
 			return dev_err_probe(cpu_dev, PTR_ERR(info->cci_dev),
@@ -425,7 +443,13 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
 		goto out_free_inter_clock;
 	}
 
-	ret = regulator_enable(info->proc_reg);
+	/*
+	 * LOCAL: the supply of the MT6797 A72 pair goes on and off with the
+	 * cluster (mt6797-big-cluster); here it is only scaled.
+	 */
+	info->proc_switched_elsewhere = info->soc_data->ccifreq_supported &&
+					!info->ccifreq_used;
+	ret = info->proc_switched_elsewhere ? 0 : regulator_enable(info->proc_reg);
 	if (ret) {
 		dev_err_probe(cpu_dev, ret, "cpu%d: failed to enable vproc\n", cpu);
 		goto out_free_proc_reg;
@@ -476,7 +500,7 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
 		goto out_disable_mux_clock;
 	}
 
-	if (info->soc_data->ccifreq_supported) {
+	if (info->ccifreq_used) {
 		info->vproc_on_boot = regulator_get_voltage(info->proc_reg);
 		if (info->vproc_on_boot < 0) {
 			ret = dev_err_probe(info->cpu_dev, info->vproc_on_boot,
@@ -542,7 +566,8 @@ out_free_sram_reg:
 		regulator_put(info->sram_reg);
 
 out_disable_proc_reg:
-	regulator_disable(info->proc_reg);
+	if (!info->proc_switched_elsewhere)
+		regulator_disable(info->proc_reg);
 
 out_free_proc_reg:
 	regulator_put(info->proc_reg);
@@ -554,7 +579,7 @@ out_free_mux_clock:
 	clk_put(info->cpu_clk);
 
 out_put_cci_dev:
-	if (info->soc_data->ccifreq_supported)
+	if (info->ccifreq_used)
 		put_device(info->cci_dev);
 
 	return ret;
@@ -562,7 +587,8 @@ out_put_cci_dev:
 
 static void mtk_cpu_dvfs_info_release(struct mtk_cpu_dvfs_info *info)
 {
-	regulator_disable(info->proc_reg);
+	if (!info->proc_switched_elsewhere)
+		regulator_disable(info->proc_reg);
 	regulator_put(info->proc_reg);
 	if (info->sram_reg) {
 		regulator_disable(info->sram_reg);
@@ -574,7 +600,7 @@ static void mtk_cpu_dvfs_info_release(struct mtk_cpu_dvfs_info *info)
 	clk_put(info->inter_clk);
 	dev_pm_opp_of_cpumask_remove_table(&info->cpus);
 	dev_pm_opp_unregister_notifier(info->cpu_dev, &info->opp_nb);
-	if (info->soc_data->ccifreq_supported)
+	if (info->ccifreq_used)
 		put_device(info->cci_dev);
 }
 
@@ -604,6 +630,7 @@ static int mtk_cpufreq_init(struct cpufreq_policy *policy)
 	policy->driver_data = info;
 	policy->clk = info->cpu_clk;
 	policy->suspend_freq = dev_pm_opp_get_suspend_opp_freq(info->cpu_dev) / 1000;
+	policy->cpuinfo.transition_latency = info->soc_data->transition_latency_ns;
 
 	return 0;
 }
@@ -615,6 +642,22 @@ static void mtk_cpufreq_exit(struct cpufreq_policy *policy)
 	dev_pm_opp_free_cpufreq_table(info->cpu_dev, &policy->freq_table);
 }
 
+/*
+ * LOCAL: keep the policy's frequency table while all of its CPUs are offline.
+ * The cooling device of the policy stays registered then, and the thermal
+ * core went through the freed table (NULL dereference in get_state_freq())
+ * when thermal offlining took the last CPU of a cluster away.
+ */
+static int mtk_cpufreq_online(struct cpufreq_policy *policy)
+{
+	return 0;
+}
+
+static int mtk_cpufreq_offline(struct cpufreq_policy *policy)
+{
+	return 0;
+}
+
 static struct cpufreq_driver mtk_cpufreq_driver = {
 	.flags = CPUFREQ_NEED_INITIAL_FREQ_CHECK |
 		 CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
@@ -624,6 +667,8 @@ static struct cpufreq_driver mtk_cpufreq_driver = {
 	.get = cpufreq_generic_get,
 	.init = mtk_cpufreq_init,
 	.exit = mtk_cpufreq_exit,
+	.online = mtk_cpufreq_online,
+	.offline = mtk_cpufreq_offline,
 	.register_em = cpufreq_register_em_with_opp,
 	.suspend = cpufreq_generic_suspend,
 	.name = "mtk-cpufreq",
@@ -633,6 +678,7 @@ static int mtk_cpufreq_probe(struct platform_device *pdev)
 {
 	const struct mtk_cpufreq_platform_data *data;
 	struct mtk_cpu_dvfs_info *info, *tmp;
+	struct device *cpu_dev;
 	int cpu, ret;
 
 	data = dev_get_platdata(&pdev->dev);
@@ -643,6 +689,12 @@ static int mtk_cpufreq_probe(struct platform_device *pdev)
 	for_each_present_cpu(cpu) {
 		info = mtk_cpu_dvfs_info_lookup(cpu);
 		if (info)
+			continue;
+
+		/* LOCAL: CPUs without operating points run at a fixed rate */
+		cpu_dev = get_cpu_device(cpu);
+		if (cpu_dev && !of_property_present(cpu_dev->of_node,
+						    "operating-points-v2"))
 			continue;
 
 		info = devm_kzalloc_obj(&pdev->dev, *info);
@@ -718,6 +770,27 @@ static const struct mtk_cpufreq_platform_data mt7988_platform_data = {
 	.ccifreq_supported = true,
 };
 
+/*
+ * MT6797: all Cortex-A53 cores and the CCI share one Vproc buck and one SRAM
+ * LDO bank. Vendor rule: Vproc <= Vsram <= Vproc + 300 mV, Vsram 1.0-1.2 V.
+ * The lowest OPP is 780 mV against the 1.0 V SRAM floor, so the maximum shift
+ * has to be more than 220 mV or the tracking loop cannot reach it.
+ *
+ * A change is regulator traffic over I2C in steps (Vproc and the SRAM bank
+ * track each other), done by a real-time thread: with schedutil's default of
+ * one change per millisecond the three threads used 70 % of a core while
+ * scrolling. The latency makes it one change in about 10 ms.
+ */
+static const struct mtk_cpufreq_platform_data mt6797_platform_data = {
+	.min_volt_shift = 100000,
+	.max_volt_shift = 250000,
+	.proc_max_volt = 1200000,
+	.sram_min_volt = 1000000,
+	.sram_max_volt = 1200000,
+	.ccifreq_supported = true,
+	.transition_latency_ns = 6500000,
+};
+
 static const struct mtk_cpufreq_platform_data mt8183_platform_data = {
 	.min_volt_shift = 100000,
 	.max_volt_shift = 200000,
@@ -756,6 +829,7 @@ static const struct of_device_id mtk_cpufreq_machines[] __initconst __maybe_unus
 	{ .compatible = "mediatek,mt817x", .data = &mt2701_platform_data },
 	{ .compatible = "mediatek,mt8173", .data = &mt2701_platform_data },
 	{ .compatible = "mediatek,mt8176", .data = &mt2701_platform_data },
+	{ .compatible = "mediatek,mt6797", .data = &mt6797_platform_data },
 	{ .compatible = "mediatek,mt8183", .data = &mt8183_platform_data },
 	{ .compatible = "mediatek,mt8186", .data = &mt8186_platform_data },
 	{ .compatible = "mediatek,mt8365", .data = &mt2701_platform_data },
