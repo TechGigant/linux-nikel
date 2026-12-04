@@ -253,6 +253,112 @@ static const struct clk_ops mtk_mipi_tx_pll_ops = {
 	.recalc_rate = mtk_mipi_tx_pll_recalc_rate,
 };
 
+/*
+ * MT6797: same register offsets, but PLL_CON0 and BG_CON are laid out
+ * differently and the PLL has a PCW change bit.
+ */
+#define MT6797_DSI_BG_CON_VAL		0x01249240
+#define MT6797_DSI_BG_CON_MSK		GENMASK(24, 4)
+#define MT6797_DSI_MPPLL_PREDIV		GENMASK(3, 2)
+#define MT6797_DSI_MPPLL_POSDIV		GENMASK(6, 4)
+#define MT6797_DSI_MPPLL_S2QDIV		GENMASK(13, 12)
+#define MT6797_MIPITX_DSI_PLL_CHG	0x60
+#define MT6797_DSI_MPPLL_SDM_PCW_CHG	BIT(0)
+
+static int mt6797_mipi_tx_pll_prepare(struct clk_hw *hw)
+{
+	struct mtk_mipi_tx *mipi_tx = mtk_mipi_tx_from_clk_hw(hw);
+	void __iomem *base = mipi_tx->regs;
+	u8 txdiv, posdiv;
+	u64 pcw;
+
+	if (mipi_tx->data_rate >= 500000000) {
+		txdiv = 1;
+		posdiv = 0;
+	} else if (mipi_tx->data_rate >= 250000000) {
+		txdiv = 2;
+		posdiv = 1;
+	} else if (mipi_tx->data_rate >= 125000000) {
+		txdiv = 4;
+		posdiv = 2;
+	} else if (mipi_tx->data_rate > 62000000) {
+		txdiv = 8;
+		posdiv = 3;
+	} else if (mipi_tx->data_rate >= 50000000) {
+		txdiv = 16;
+		posdiv = 4;
+	} else {
+		return -EINVAL;
+	}
+
+	mtk_phy_update_bits(base + MIPITX_DSI_BG_CON,
+			    MT6797_DSI_BG_CON_MSK | RG_DSI_BG_CORE_EN,
+			    MT6797_DSI_BG_CON_VAL | RG_DSI_BG_CORE_EN);
+
+	usleep_range(1000, 1100);
+
+	mtk_phy_set_bits(base + MIPITX_DSI_CON,
+			 RG_DSI_CKG_LDOOUT_EN | RG_DSI_LDOCORE_EN);
+
+	mtk_phy_update_bits(base + MIPITX_DSI_PLL_PWR,
+			    RG_DSI_MPPLL_SDM_PWR_ON | RG_DSI_MPPLL_SDM_ISO_EN,
+			    RG_DSI_MPPLL_SDM_PWR_ON);
+
+	usleep_range(1000, 1100);
+
+	mtk_phy_clear_bits(base + MIPITX_DSI_PLL_CON0, RG_DSI_MPPLL_PLL_EN);
+
+	mtk_phy_update_bits(base + MIPITX_DSI_PLL_CON0,
+			    MT6797_DSI_MPPLL_S2QDIV | MT6797_DSI_MPPLL_POSDIV |
+			    MT6797_DSI_MPPLL_PREDIV,
+			    FIELD_PREP(MT6797_DSI_MPPLL_S2QDIV, 2) |
+			    FIELD_PREP(MT6797_DSI_MPPLL_POSDIV, posdiv));
+
+	/* PCW = data rate * txdiv / 13 MHz, 7 integer and 24 fractional bits */
+	pcw = div_u64(((u64)mipi_tx->data_rate * 2 * txdiv) << 24, 26000000);
+	writel(pcw, base + MIPITX_DSI_PLL_CON2);
+
+	mtk_phy_set_bits(base + MIPITX_DSI_PLL_CON1, RG_DSI_MPPLL_SDM_FRA_EN);
+
+	mtk_phy_set_bits(base + MIPITX_DSI_PLL_CON0, RG_DSI_MPPLL_PLL_EN);
+
+	usleep_range(1000, 1100);
+
+	mtk_phy_clear_bits(base + MT6797_MIPITX_DSI_PLL_CHG,
+			   MT6797_DSI_MPPLL_SDM_PCW_CHG);
+	mtk_phy_set_bits(base + MT6797_MIPITX_DSI_PLL_CHG,
+			 MT6797_DSI_MPPLL_SDM_PCW_CHG);
+
+	mtk_phy_clear_bits(base + MIPITX_DSI_PLL_CON1, RG_DSI_MPPLL_SDM_SSC_EN);
+
+	return 0;
+}
+
+static void mt6797_mipi_tx_pll_unprepare(struct clk_hw *hw)
+{
+	struct mtk_mipi_tx *mipi_tx = mtk_mipi_tx_from_clk_hw(hw);
+	void __iomem *base = mipi_tx->regs;
+
+	mtk_phy_clear_bits(base + MIPITX_DSI_PLL_CON0, RG_DSI_MPPLL_PLL_EN);
+
+	mtk_phy_update_bits(base + MIPITX_DSI_PLL_PWR,
+			    RG_DSI_MPPLL_SDM_ISO_EN | RG_DSI_MPPLL_SDM_PWR_ON,
+			    RG_DSI_MPPLL_SDM_ISO_EN);
+
+	mtk_phy_clear_bits(base + MIPITX_DSI_CON,
+			   RG_DSI_CKG_LDOOUT_EN | RG_DSI_LDOCORE_EN);
+
+	mtk_phy_clear_bits(base + MIPITX_DSI_BG_CON, RG_DSI_BG_CORE_EN);
+}
+
+static const struct clk_ops mt6797_mipi_tx_pll_ops = {
+	.prepare = mt6797_mipi_tx_pll_prepare,
+	.unprepare = mt6797_mipi_tx_pll_unprepare,
+	.determine_rate = mtk_mipi_tx_pll_determine_rate,
+	.set_rate = mtk_mipi_tx_pll_set_rate,
+	.recalc_rate = mtk_mipi_tx_pll_recalc_rate,
+};
+
 static void mtk_mipi_tx_power_on_signal(struct phy *phy)
 {
 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
@@ -282,6 +388,12 @@ static void mtk_mipi_tx_power_off_signal(struct phy *phy)
 const struct mtk_mipitx_data mt2701_mipitx_data = {
 	.mppll_preserve = 3,
 	.mipi_tx_clk_ops = &mtk_mipi_tx_pll_ops,
+	.mipi_tx_enable_signal = mtk_mipi_tx_power_on_signal,
+	.mipi_tx_disable_signal = mtk_mipi_tx_power_off_signal,
+};
+
+const struct mtk_mipitx_data mt6797_mipitx_data = {
+	.mipi_tx_clk_ops = &mt6797_mipi_tx_pll_ops,
 	.mipi_tx_enable_signal = mtk_mipi_tx_power_on_signal,
 	.mipi_tx_disable_signal = mtk_mipi_tx_power_off_signal,
 };

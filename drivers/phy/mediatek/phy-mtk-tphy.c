@@ -16,6 +16,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/phy/phy.h>
+#include <linux/phy/phy-mtk-tphy.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 
@@ -111,6 +112,9 @@
 
 #define U3P_U2PHYDTM1		0x06C
 #define P2C_RG_UART_EN			BIT(16)
+#define P2C_FORCE_VBUSVALID		BIT(13)
+#define P2C_FORCE_SESSEND		BIT(12)
+#define P2C_FORCE_AVALID		BIT(10)
 #define P2C_FORCE_IDDIG		BIT(9)
 #define P2C_RG_VBUSVALID		BIT(5)
 #define P2C_RG_SESSEND			BIT(4)
@@ -319,6 +323,8 @@ struct mtk_phy_instance {
 	struct clk_bulk_data clks[TPHY_CLKS_CNT];
 	u32 index;
 	u32 type;
+	/* LOCAL: the translate hook runs once per consumer of the port */
+	bool debugfs_done;
 	struct regmap *type_sw;
 	u32 type_sw_reg;
 	u32 type_sw_index;
@@ -875,6 +881,14 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
 	mtk_phy_set_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
 
 	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
+
+	/*
+	 * LOCAL: the MT6797 PHY does not see VBUS by itself; the vendor
+	 * driver forces the session-valid signals to the values set here.
+	 */
+	if (of_device_is_compatible(tphy->dev->of_node, "mediatek,mt6797-tphy"))
+		mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_FORCE_VBUSVALID |
+				 P2C_FORCE_SESSEND | P2C_FORCE_AVALID);
 
 	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
 
@@ -1444,8 +1458,20 @@ static int mtk_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	struct mtk_phy_instance *instance = phy_get_drvdata(phy);
 	struct mtk_tphy *tphy = dev_get_drvdata(phy->dev.parent);
 
-	if (instance->type == PHY_TYPE_USB2)
-		u2_phy_instance_set_mode(tphy, instance, mode);
+	if (instance->type != PHY_TYPE_USB2)
+		return 0;
+
+	if (mode == PHY_MODE_USB_DEVICE && submode) {
+		void __iomem *com = instance->u2_banks.com;
+
+		if (submode == MTK_TPHY_SUBMODE_CHG_DET_START)
+			mtk_phy_set_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
+		else
+			mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
+		return 0;
+	}
+
+	u2_phy_instance_set_mode(tphy, instance, mode);
 
 	return 0;
 }
@@ -1504,7 +1530,10 @@ static struct phy *mtk_phy_xlate(struct device *dev,
 
 	phy_parse_property(tphy, instance);
 	phy_type_set(instance);
-	phy_debugfs_init(instance);
+	if (!instance->debugfs_done) {
+		phy_debugfs_init(instance);
+		instance->debugfs_done = true;
+	}
 
 	return instance->phy;
 }

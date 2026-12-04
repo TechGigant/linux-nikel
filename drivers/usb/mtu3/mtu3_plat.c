@@ -288,10 +288,9 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 			     &ssusb->u2p_dis_msk);
 
 	otg_sx->vbus = devm_regulator_get(dev, "vbus");
-	if (IS_ERR(otg_sx->vbus)) {
-		dev_err(dev, "failed to get vbus\n");
-		return PTR_ERR(otg_sx->vbus);
-	}
+	if (IS_ERR(otg_sx->vbus))
+		return dev_err_probe(dev, PTR_ERR(otg_sx->vbus),
+				     "failed to get vbus\n");
 
 	if (ssusb->dr_mode == USB_DR_MODE_HOST)
 		goto out;
