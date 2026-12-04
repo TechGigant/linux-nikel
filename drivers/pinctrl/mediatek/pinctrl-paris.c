@@ -122,6 +122,20 @@ static int mtk_pinmux_gpio_set_direction(struct pinctrl_dev *pctldev,
 
 	desc = (const struct mtk_pin_desc *)&hw->soc->pins[pin];
 
+	/*
+	 * A pin whose interrupt was requested has been muxed to its EINT
+	 * function, which on some pins is not the GPIO mode; it stays there
+	 * when the interrupt is freed. A consumer that then drives the line
+	 * (touch controllers wake up through their interrupt pin) needs the
+	 * GPIO function back, or the output never reaches the pad.
+	 */
+	if (!input) {
+		int err = mtk_hw_set_value(hw, desc, PINCTRL_PIN_REG_MODE,
+					   hw->soc->gpio_m);
+		if (err)
+			return err;
+	}
+
 	/* hardware would take 0 as input direction */
 	return mtk_hw_set_value(hw, desc, PINCTRL_PIN_REG_DIR, !input);
 }

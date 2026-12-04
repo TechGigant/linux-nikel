@@ -390,6 +390,34 @@ static const struct mtk_i2c_compatible mt6577_compat = {
 	.max_dma_support = 32,
 };
 
+static const struct i2c_adapter_quirks mt6797_i2c_quirks = {
+	.flags = I2C_AQ_COMB_WRITE_THEN_READ,
+	.max_num_msgs = 1,
+	.max_write_len = 255,
+	.max_read_len = 255,
+	.max_comb_1st_msg_len = 255,
+	.max_comb_2nd_msg_len = 255,
+};
+
+/*
+ * Like MT6577, but the read length of a combined write-read transfer goes
+ * into TRANSFER_LEN_AUX. The exception is the bus at 0x1100e000 (I2C6),
+ * which is described with the MT6577 compatible alone.
+ */
+static const struct mtk_i2c_compatible mt6797_compat = {
+	.quirks = &mt6797_i2c_quirks,
+	.regs = mt_i2c_regs_v1,
+	.pmic_i2c = 0,
+	.dcm = 1,
+	.auto_restart = 0,
+	.aux_len_reg = 1,
+	.timing_adjust = 0,
+	.dma_sync = 0,
+	.ltiming_adjust = 0,
+	.apdma_sync = 0,
+	.max_dma_support = 32,
+};
+
 static const struct mtk_i2c_compatible mt6589_compat = {
 	.quirks = &mt6577_i2c_quirks,
 	.regs = mt_i2c_regs_v1,
@@ -526,6 +554,7 @@ static const struct mtk_i2c_compatible mt8192_compat = {
 static const struct of_device_id mtk_i2c_of_match[] = {
 	{ .compatible = "mediatek,mt2712-i2c", .data = &mt2712_compat },
 	{ .compatible = "mediatek,mt6577-i2c", .data = &mt6577_compat },
+	{ .compatible = "mediatek,mt6797-i2c", .data = &mt6797_compat },
 	{ .compatible = "mediatek,mt6589-i2c", .data = &mt6589_compat },
 	{ .compatible = "mediatek,mt7622-i2c", .data = &mt7622_compat },
 	{ .compatible = "mediatek,mt7981-i2c", .data = &mt7981_compat },
