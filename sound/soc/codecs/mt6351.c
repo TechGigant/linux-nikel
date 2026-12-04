@@ -1206,18 +1206,12 @@ static const struct snd_soc_dapm_widget mt6351_dapm_widgets[] = {
 			       mt_aif_out_event,
 			       SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_PRE_PMD),
 
-	SND_SOC_DAPM_SUPPLY_S("VUSB33_LDO", SUPPLY_SUBSEQ_ENABLE,
-			      MT6351_LDO_VUSB33_CON0, RG_VUSB33_EN, 0,
-			      NULL, 0),
-	SND_SOC_DAPM_SUPPLY_S("VUSB33_LDO_CTRL", SUPPLY_SUBSEQ_SETTING,
-			      MT6351_LDO_VUSB33_CON0, RG_VUSB33_ON_CTRL, 1,
-			      NULL, 0),
-
-	SND_SOC_DAPM_SUPPLY_S("VA18_LDO", SUPPLY_SUBSEQ_ENABLE,
-			      MT6351_LDO_VA18_CON0, RG_VA18_EN, 0, NULL, 0),
-	SND_SOC_DAPM_SUPPLY_S("VA18_LDO_CTRL", SUPPLY_SUBSEQ_SETTING,
-			      MT6351_LDO_VA18_CON0, RG_VA18_ON_CTRL, 1,
-			      NULL, 0),
+	/*
+	 * LOCAL: the VUSB33_LDO/VA18_LDO supply widgets are removed. They
+	 * drove the LDO enable bits through the codec regmap, behind the
+	 * regulator framework, and DAPM switches unused supplies off; on nikel
+	 * both rails are always on and VUSB33 feeds the USB PHY.
+	 */
 
 	SND_SOC_DAPM_SUPPLY_S("ADC CLKGEN", SUPPLY_SUBSEQ_ENABLE,
 			      MT6351_AUDENC_ANA_CON3, RG_AUDADCCLKRSTB, 0,
@@ -1282,10 +1276,6 @@ static const struct snd_soc_dapm_widget mt6351_dapm_widgets[] = {
 static const struct snd_soc_dapm_route mt6351_dapm_routes[] = {
 	/* Capture */
 	{"AIF1TX", NULL, "AIF Out Mux"},
-	{"AIF1TX", NULL, "VUSB33_LDO"},
-	{"VUSB33_LDO", NULL, "VUSB33_LDO_CTRL"},
-	{"AIF1TX", NULL, "VA18_LDO"},
-	{"VA18_LDO", NULL, "VA18_LDO_CTRL"},
 
 	{"AIF1TX", NULL, "AUDGLB"},
 	{"AIF1TX", NULL, "CLKSQ Audio"},
@@ -1460,6 +1450,9 @@ static int mt6351_codec_driver_probe(struct platform_device *pdev)
 	priv->dev = &pdev->dev;
 
 	priv->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+	/* As a cell of the PMIC MFD the regmap is the PMIC wrapper's */
+	if (!priv->regmap && pdev->dev.parent->parent)
+		priv->regmap = dev_get_regmap(pdev->dev.parent->parent, NULL);
 	if (!priv->regmap)
 		return -ENODEV;
 

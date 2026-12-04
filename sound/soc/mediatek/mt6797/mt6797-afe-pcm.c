@@ -381,8 +381,65 @@ static const struct snd_soc_dapm_route mt6797_memif_routes[] = {
 	{"UL_MONO_2_CH1", "ADDA_UL_CH2", "ADDA Capture"},
 };
 
+/*
+ * The block loses its registers in deep suspend. What a stream or a mixer
+ * control has set up is saved and written back; AFE_DAC_CON0 with the
+ * enable bits comes last.
+ */
+static const unsigned int mt6797_afe_backup_list[] = {
+	AUDIO_TOP_CON0, AUDIO_TOP_CON1,
+	AFE_DAC_CON1,
+	AFE_CONN0, AFE_CONN1, AFE_CONN2, AFE_CONN3, AFE_CONN4, AFE_CONN5,
+	AFE_CONN6, AFE_CONN7, AFE_CONN8, AFE_CONN9, AFE_CONN10, AFE_CONN11,
+	AFE_CONN12, AFE_CONN13, AFE_CONN14, AFE_CONN15, AFE_CONN16,
+	AFE_CONN17, AFE_CONN18, AFE_CONN19, AFE_CONN20, AFE_CONN21,
+	AFE_CONN22, AFE_CONN23, AFE_CONN24, AFE_CONN25, AFE_CONN26,
+	AFE_CONN27, AFE_CONN28, AFE_CONN29,
+	AFE_CONN_24BIT,
+	AFE_DL1_BASE, AFE_DL1_END, AFE_DL2_BASE, AFE_DL2_END,
+	AFE_DL3_BASE, AFE_DL3_END, AFE_AWB_BASE, AFE_AWB_END,
+	AFE_VUL_BASE, AFE_VUL_END, AFE_VUL_D2_BASE, AFE_VUL_D2_END,
+	AFE_DAI_BASE, AFE_DAI_END, AFE_MOD_DAI_BASE, AFE_MOD_DAI_END,
+	AFE_MEMIF_MSB, AFE_MEMIF_HD_MODE, AFE_MEMIF_HDALIGN,
+	AFE_IRQ_MCU_CON, AFE_IRQ_MCU_CNT1, AFE_IRQ_MCU_CNT2,
+	AFE_IRQ_MCU_CNT3, AFE_IRQ_MCU_CNT4, AFE_IRQ_MCU_CNT5,
+	AFE_IRQ_MCU_CNT7,
+	AFE_DAC_CON0,
+};
+
+/*
+ * The interconnection registers are set by mixer controls and have to
+ * survive also when no stream is open, so the block is woken for the save.
+ */
+static int mt6797_afe_component_suspend(struct snd_soc_component *component)
+{
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	ret = pm_runtime_resume_and_get(afe->dev);
+	if (ret)
+		return ret;
+
+	return mtk_afe_suspend(component);
+}
+
+static int mt6797_afe_component_resume(struct snd_soc_component *component)
+{
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	ret = mtk_afe_resume(component);
+	pm_runtime_put(afe->dev);
+
+	return ret;
+}
+
 static const struct snd_soc_component_driver mt6797_afe_pcm_dai_component = {
 	.name = "mt6797-afe-pcm-dai",
+	.suspend = mt6797_afe_component_suspend,
+	.resume = mt6797_afe_component_resume,
+	/* the platform component of the same device has the plain name */
+	.debugfs_prefix = "dai",
 };
 
 static const struct mtk_base_memif_data memif_data[MT6797_MEMIF_NUM] = {
@@ -822,6 +879,8 @@ static int mt6797_afe_pcm_dev_probe(struct platform_device *pdev)
 	afe->memif_fs = mt6797_memif_fs;
 	afe->irq_fs = mt6797_irq_fs;
 
+	afe->reg_back_up_list = mt6797_afe_backup_list;
+	afe->reg_back_up_list_num = ARRAY_SIZE(mt6797_afe_backup_list);
 	afe->runtime_resume = mt6797_afe_runtime_resume;
 	afe->runtime_suspend = mt6797_afe_runtime_suspend;
 
