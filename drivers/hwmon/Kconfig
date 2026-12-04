@@ -1529,6 +1529,16 @@ config SENSORS_MINISFORUM_UM780XTX
 	  This driver can also be built as a module. If so, the module
 	  will be called minisforum-um780xtx.
 
+config SENSORS_MT6351_FGADC
+	tristate "MediaTek MT6351 fuel-gauge ADC current monitor"
+	depends on MFD_MT6397
+	help
+	  Battery current and charge counter from the fuel-gauge ADC of the
+	  MediaTek MT6351 PMIC.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called mt6351-fgadc.
+
 config SENSORS_MR75203
 	tristate "Moortec Semiconductor MR75203 PVT Controller"
 	select REGMAP_MMIO

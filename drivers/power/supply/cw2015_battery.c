@@ -18,6 +18,7 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/thermal.h>
 #include <linux/time.h>
 #include <linux/workqueue.h>
 #include <linux/devm-helpers.h>
@@ -48,7 +49,8 @@
 /* reset gauge of no valid state of charge could be polled for 40s */
 #define CW2015_BAT_SOC_ERROR_MS		(40 * MSEC_PER_SEC)
 /* reset gauge if state of charge stuck for half an hour during charging */
-#define CW2015_BAT_CHARGING_STUCK_MS	(1800 * MSEC_PER_SEC)
+#define CW2015_BAT_NOT_EMPTY_MV		3800
+#define CW2015_BAT_EMPTY_POLLS		3
 
 /* poll interval from CellWise GPL Android driver example */
 #define CW2015_DEFAULT_POLL_INTERVAL_MS		8000
@@ -68,6 +70,11 @@ struct cw_battery {
 	bool battery_changed;
 
 	int soc;
+	/* LOCAL: the gauge's reading at which the charger stops, "cellwise,full-soc-percent" */
+	u32 soc_full;
+	/* LOCAL: thermal zone of the cell's thermistor, "cellwise,battery-temp-zone" */
+	const char *bat_tz_name;
+	struct thermal_zone_device *bat_tz;
 	int voltage_mv;
 	int status;
 	int time_to_empty;
@@ -78,6 +85,7 @@ struct cw_battery {
 
 	unsigned int read_errors;
 	unsigned int charge_stuck_cnt;
+	unsigned int empty_resets;
 };
 
 static int cw_read_word(struct cw_battery *cw_bat, u8 reg, u16 *val)
@@ -241,6 +249,16 @@ static int cw_power_on_reset(struct cw_battery *cw_bat)
 	if (ret)
 		return ret;
 
+	/*
+	 * LOCAL: waking the gauge from sleep is not enough. On the CW2015 of
+	 * the Redmi Note 4 (MTK) the update flag and the profile survive it,
+	 * so cw_init() changes nothing, and the state of charge then runs
+	 * down to 0 % within an hour whatever the battery does. Upload the
+	 * profile again, which restarts the estimate.
+	 */
+	if (cw_bat->bat_profile)
+		return cw_update_profile(cw_bat);
+
 	ret = cw_init(cw_bat);
 	if (ret)
 		return ret;
@@ -275,17 +293,30 @@ static int cw_get_soc(struct cw_battery *cw_bat)
 	}
 	cw_bat->read_errors = 0;
 
-	/* Reset gauge if stuck while charging */
-	if (cw_bat->status == POWER_SUPPLY_STATUS_CHARGING && soc == cw_bat->soc) {
-		int max_stuck_cycles =
-			CW2015_BAT_CHARGING_STUCK_MS / cw_bat->poll_interval_ms;
+	/*
+	 * LOCAL: a battery that is charged to less than the voltage the
+	 * gauge's profile was made for is full below 100 on the gauge's scale.
+	 * Report it on the scale of what the charger does.
+	 */
+	if (cw_bat->soc_full < 100)
+		soc = min(100U, DIV_ROUND_CLOSEST(soc * 100, cw_bat->soc_full));
 
-		cw_bat->charge_stuck_cnt++;
-		if (cw_bat->charge_stuck_cnt > max_stuck_cycles) {
+	/*
+	 * LOCAL: no reset for a state of charge that stands still while
+	 * charging: half an hour at one value is normal on a slow charger, and
+	 * the reset is what broke the estimate (see cw_power_on_reset()).
+	 * Restart the gauge when it claims an empty battery at a voltage that
+	 * an empty battery cannot have, a few times at most.
+	 */
+	if (soc == 0 && cw_bat->voltage_mv > CW2015_BAT_NOT_EMPTY_MV &&
+	    cw_bat->bat_profile && cw_bat->empty_resets < CW2015_RESET_TRIES) {
+		if (++cw_bat->charge_stuck_cnt > CW2015_BAT_EMPTY_POLLS) {
 			dev_warn(cw_bat->dev,
-				 "SoC stuck @%u%%, resetting gauge\n", soc);
+				 "0%% at %d mV, restarting the gauge\n",
+				 cw_bat->voltage_mv);
 			cw_power_on_reset(cw_bat);
 			cw_bat->charge_stuck_cnt = 0;
+			cw_bat->empty_resets++;
 		}
 	} else {
 		cw_bat->charge_stuck_cnt = 0;
@@ -504,14 +535,34 @@ static int cw_battery_get_property(struct power_supply *psy,
 		break;
 
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		val->intval = max(cw_bat->battery->charge_full_design_uah, 0);
+		val->intval = val->intval / 100 * cw_bat->soc_full;
+		break;
+
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		val->intval = max(cw_bat->battery->charge_full_design_uah, 0);
 		break;
 
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 		val->intval = cw_bat->battery->charge_full_design_uah;
+		val->intval = val->intval / 100 * cw_bat->soc_full;
 		val->intval = val->intval * cw_bat->soc / 100;
 		break;
+
+	case POWER_SUPPLY_PROP_TEMP: {
+		int temp;
+
+		if (!cw_bat->bat_tz_name)
+			return -ENODATA;
+		/* The zone may register after the gauge */
+		if (IS_ERR_OR_NULL(cw_bat->bat_tz))
+			cw_bat->bat_tz = thermal_zone_get_zone_by_name(cw_bat->bat_tz_name);
+		if (IS_ERR(cw_bat->bat_tz) ||
+		    thermal_zone_get_temp(cw_bat->bat_tz, &temp))
+			return -ENODATA;
+		val->intval = temp / 100;
+		break;
+	}
 
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		if (cw_battery_valid_time_to_empty(cw_bat) &&
@@ -546,11 +597,13 @@ static enum power_supply_property cw_battery_properties[] = {
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_CHARGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_TEMP,
 };
 
 static const struct power_supply_desc cw2015_bat_desc = {
 	.name		= "cw2015-battery",
 	.type		= POWER_SUPPLY_TYPE_BATTERY,
+	.no_thermal	= true,
 	.properties	= cw_battery_properties,
 	.num_properties	= ARRAY_SIZE(cw_battery_properties),
 	.get_property	= cw_battery_get_property,
@@ -582,6 +635,14 @@ static int cw2015_parse_properties(struct cw_battery *cw_bat)
 		if (ret)
 			return ret;
 	}
+
+	if (device_property_read_u32(dev, "cellwise,full-soc-percent",
+				     &cw_bat->soc_full) ||
+	    cw_bat->soc_full < 50 || cw_bat->soc_full > 100)
+		cw_bat->soc_full = 100;
+
+	device_property_read_string(dev, "cellwise,battery-temp-zone",
+				    &cw_bat->bat_tz_name);
 
 	ret = device_property_read_u32(dev, "cellwise,monitor-interval-ms",
 				       &cw_bat->poll_interval_ms);

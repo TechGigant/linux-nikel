@@ -18,6 +18,7 @@
 #include <linux/workqueue.h>
 #include <linux/i2c.h>
 #include <linux/extcon-provider.h>
+#include <linux/thermal.h>
 
 #define	BQ24190_MANUFACTURER	"Texas Instruments"
 
@@ -221,6 +222,9 @@ enum bq24190_chip {
  * to the user, have the interrupt handler save the reg's value and retrieve
  * it in the appropriate health/status routine.
  */
+#define BQ24190_COLD_STEPS	4
+#define BQ24190_COLD_HYST	2000
+
 struct bq24190_dev_info {
 	struct i2c_client		*client;
 	struct device			*dev;
@@ -228,11 +232,24 @@ struct bq24190_dev_info {
 	struct power_supply		*charger;
 	struct power_supply		*battery;
 	struct delayed_work		input_current_limit_work;
+	/* Status polling for boards that do not wire up the INT pin */
+	struct delayed_work		poll_work;
 	char				model_name[I2C_NAME_SIZE];
 	bool				initialized;
 	bool				irq_event;
 	bool				otg_vbus_enabled;
 	int				charge_type;
+	bool				thermal_hold;	/* LOCAL: charging held off by a thermal zone */
+	/*
+	 * LOCAL: charge current limits for a cold battery, "ti,cold-charge-limits":
+	 * below cold_temp[i] (millidegrees) at most cold_limit[i] (0: no charging)
+	 */
+	struct thermal_zone_device	*bat_tz;
+	const char			*bat_tz_name;
+	int				cold_temp[BQ24190_COLD_STEPS];
+	int				cold_limit[BQ24190_COLD_STEPS];
+	int				cold_steps;
+	int				cold_band;	/* cold_steps: not cold */
 	u16				sys_min;
 	u16				iprechg;
 	u16				iterm;
@@ -959,6 +976,39 @@ static int bq24190_charger_set_charge_type(struct bq24190_dev_info *bdi,
 	if (bdi->otg_vbus_enabled)
 		return 0;
 
+	/* LOCAL: not while the battery is too warm; applied when that ends */
+	if (bdi->thermal_hold)
+		chg_config = 0x0;
+
+	/* LOCAL: nor while it is too cold, and with less current when cool */
+	if (bdi->cold_band < bdi->cold_steps) {
+		int limit = bdi->cold_limit[bdi->cold_band];
+
+		if (!limit)
+			chg_config = 0x0;
+		else if (limit < bq24190_ccc_ichg_values[0])
+			force_20pct = 0x1;
+	}
+
+	if (chg_config && bdi->cold_steps && bdi->ichg) {
+		int ichg = bdi->ichg;
+
+		if (bdi->cold_band < bdi->cold_steps && !force_20pct)
+			ichg = min(ichg, bdi->cold_limit[bdi->cold_band]);
+		else if (bdi->cold_band < bdi->cold_steps &&
+			 val->intval == POWER_SUPPLY_CHARGE_TYPE_FAST)
+			ichg = min_t(int, bdi->ichg_max,
+				     5 * bdi->cold_limit[bdi->cold_band]);
+
+		ret = bq24190_set_field_val(bdi, BQ24190_REG_CCC,
+					    BQ24190_REG_CCC_ICHG_MASK,
+					    BQ24190_REG_CCC_ICHG_SHIFT,
+					    bq24190_ccc_ichg_values,
+					    bdi->info->ichg_array_size, ichg);
+		if (ret < 0)
+			return ret;
+	}
+
 	if (chg_config) { /* Enabling the charger */
 		ret = bq24190_write_mask(bdi, BQ24190_REG_CCC,
 				BQ24190_REG_CCC_FORCE_20PCT_MASK,
@@ -977,6 +1027,60 @@ static int bq24190_charger_set_charge_type(struct bq24190_dev_info *bdi,
 
 	return bdi->info->set_chg_config(bdi, chg_config);
 }
+
+/*
+ * LOCAL: a cooling device with one step, "do not charge", for a thermal zone
+ * on the battery temperature (the chip's own thermistor input is not wired
+ * on every board). Present when the node has #cooling-cells.
+ */
+static int bq24190_cdev_get_max_state(struct thermal_cooling_device *cdev,
+				      unsigned long *state)
+{
+	*state = 1;
+	return 0;
+}
+
+static int bq24190_cdev_get_cur_state(struct thermal_cooling_device *cdev,
+				      unsigned long *state)
+{
+	struct bq24190_dev_info *bdi = cdev->devdata;
+
+	*state = bdi->thermal_hold;
+	return 0;
+}
+
+static int bq24190_cdev_set_cur_state(struct thermal_cooling_device *cdev,
+				      unsigned long state)
+{
+	struct bq24190_dev_info *bdi = cdev->devdata;
+	union power_supply_propval val;
+	int ret;
+
+	if (state > 1)
+		return -EINVAL;
+	if (bdi->thermal_hold == state)
+		return 0;
+
+	ret = pm_runtime_resume_and_get(bdi->dev);
+	if (ret < 0)
+		return ret;
+
+	bdi->thermal_hold = state;
+	val.intval = bdi->charge_type;
+	ret = bq24190_charger_set_charge_type(bdi, &val);
+	dev_info(bdi->dev, "thermal: charging %s\n",
+		 state ? "held off" : "allowed again");
+
+	pm_runtime_put_autosuspend(bdi->dev);
+
+	return ret;
+}
+
+static const struct thermal_cooling_device_ops bq24190_cdev_ops = {
+	.get_max_state = bq24190_cdev_get_max_state,
+	.get_cur_state = bq24190_cdev_get_cur_state,
+	.set_cur_state = bq24190_cdev_set_cur_state,
+};
 
 static int bq24190_charger_get_ntc_status(u8 value)
 {
@@ -1912,6 +2016,73 @@ static irqreturn_t bq24190_irq_handler_thread(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+#define BQ24190_POLL_INTERVAL	(5 * HZ)
+#define BQ24190_COLD_INTERVAL	(30 * HZ)
+
+/* test: a battery temperature in millidegrees to use instead of the measured one */
+static int cold_test_temp = INT_MIN;
+module_param(cold_test_temp, int, 0644);
+
+static void bq24190_cold_check(struct bq24190_dev_info *bdi)
+{
+	union power_supply_propval val;
+	int i, temp, band;
+
+	if (!bdi->cold_steps)
+		return;
+
+	if (IS_ERR_OR_NULL(bdi->bat_tz)) {
+		bdi->bat_tz = thermal_zone_get_zone_by_name(bdi->bat_tz_name);
+		if (IS_ERR(bdi->bat_tz))
+			return;
+	}
+	if (cold_test_temp != INT_MIN)
+		temp = cold_test_temp;
+	else if (thermal_zone_get_temp(bdi->bat_tz, &temp))
+		return;
+
+	band = bdi->cold_steps;
+	for (i = 0; i < bdi->cold_steps; i++) {
+		/* leaving a band towards warm takes some margin */
+		if (temp < bdi->cold_temp[i] +
+			   (i >= bdi->cold_band ? BQ24190_COLD_HYST : 0)) {
+			band = i;
+			break;
+		}
+	}
+	if (band == bdi->cold_band)
+		return;
+
+	if (pm_runtime_resume_and_get(bdi->dev) < 0)
+		return;
+
+	bdi->cold_band = band;
+	val.intval = bdi->charge_type;
+	bq24190_charger_set_charge_type(bdi, &val);
+	if (band < bdi->cold_steps)
+		dev_info(bdi->dev, "battery at %d mC: %s\n", temp,
+			 bdi->cold_limit[band] ? "charge current reduced" :
+			 "too cold to charge");
+	else
+		dev_info(bdi->dev, "battery at %d mC: full charge current\n", temp);
+
+	pm_runtime_put_autosuspend(bdi->dev);
+}
+
+static void bq24190_poll_work(struct work_struct *work)
+{
+	struct bq24190_dev_info *bdi =
+		container_of(work, struct bq24190_dev_info, poll_work.work);
+
+	bq24190_cold_check(bdi);
+	if (bdi->client->irq > 0) {
+		schedule_delayed_work(&bdi->poll_work, BQ24190_COLD_INTERVAL);
+		return;
+	}
+	bq24190_irq_handler_thread(0, bdi);
+	schedule_delayed_work(&bdi->poll_work, BQ24190_POLL_INTERVAL);
+}
+
 static int bq24190_check_chip(struct bq24190_dev_info *bdi)
 {
 	u8 v;
@@ -2121,7 +2292,7 @@ static int bq24190_probe(struct i2c_client *client)
 	struct device *dev = &client->dev;
 	struct power_supply_config charger_cfg = {}, battery_cfg = {};
 	struct bq24190_dev_info *bdi;
-	int ret;
+	int i, ret;
 
 	if (!i2c_check_functionality(adapter, I2C_FUNC_SMBUS_BYTE_DATA)) {
 		dev_err(dev, "No support for SMBUS_BYTE_DATA\n");
@@ -2150,10 +2321,12 @@ static int bq24190_probe(struct i2c_client *client)
 
 	i2c_set_clientdata(client, bdi);
 
-	if (client->irq <= 0) {
-		dev_err(dev, "Can't get irq info\n");
-		return -EINVAL;
-	}
+	ret = devm_delayed_work_autocancel(dev, &bdi->poll_work,
+					   bq24190_poll_work);
+	if (ret)
+		return ret;
+	if (client->irq <= 0)
+		dev_info(dev, "no interrupt, polling the status\n");
 
 	bdi->edev = devm_extcon_dev_allocate(dev, bq24190_usb_extcon_cable);
 	if (IS_ERR(bdi->edev))
@@ -2220,24 +2393,61 @@ static int bq24190_probe(struct i2c_client *client)
 
 	bdi->initialized = true;
 
-	ret = devm_request_threaded_irq(dev, client->irq, NULL,
-			bq24190_irq_handler_thread,
-			IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-			"bq24190-charger", bdi);
-	if (ret < 0)
-		goto out_charger;
+	if (client->irq > 0) {
+		ret = devm_request_threaded_irq(dev, client->irq, NULL,
+				bq24190_irq_handler_thread,
+				IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+				"bq24190-charger", bdi);
+		if (ret < 0)
+			goto out_charger;
+	}
 
 	ret = bq24190_register_vbus_regulator(bdi);
 	if (ret < 0)
 		goto out_charger;
 
+	ret = device_property_count_u32(dev, "ti,cold-charge-limits");
+	if (ret >= 2 && ret <= 2 * BQ24190_COLD_STEPS && !(ret & 1) &&
+	    !device_property_read_string(dev, "ti,battery-temp-zone",
+					 &bdi->bat_tz_name)) {
+		u32 tbl[2 * BQ24190_COLD_STEPS];
+		int n = ret / 2;
+
+		if (!device_property_read_u32_array(dev, "ti,cold-charge-limits",
+						    tbl, 2 * n)) {
+			for (i = 0; i < n; i++) {
+				bdi->cold_temp[i] = (s32)tbl[2 * i];
+				bdi->cold_limit[i] = tbl[2 * i + 1];
+			}
+			bdi->cold_steps = n;
+			bdi->cold_band = n;
+		}
+	}
+
+	if (device_property_present(dev, "#cooling-cells")) {
+		struct thermal_cooling_device *cdev;
+
+		cdev = devm_thermal_of_cooling_device_register(dev, 0,
+							       "charger", bdi,
+							       &bq24190_cdev_ops);
+		if (IS_ERR(cdev)) {
+			ret = PTR_ERR(cdev);
+			goto out_charger;
+		}
+	}
+
 	ret = devm_device_init_wakeup(dev);
 	if (ret < 0)
 		goto out_charger;
 
-	ret = devm_pm_set_wake_irq(dev, client->irq);
-	if (ret < 0)
-		goto out_charger;
+	if (client->irq > 0) {
+		ret = devm_pm_set_wake_irq(dev, client->irq);
+		if (ret < 0)
+			goto out_charger;
+	}
+	/* LOCAL: with an interrupt the poll is only the cold-battery check */
+	if (client->irq <= 0 || bdi->cold_steps)
+		schedule_delayed_work(&bdi->poll_work, BQ24190_POLL_INTERVAL);
 
 	pm_runtime_put_autosuspend(dev);
 

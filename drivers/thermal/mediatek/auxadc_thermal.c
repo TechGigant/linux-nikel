@@ -394,6 +394,23 @@ static const int mt8173_vts_index[MT8173_NUM_SENSORS] = {
 	VTS1, VTS2, VTS3, VTS4, VTSABB
 };
 
+/*
+ * MT6797 thermal sensor data. Same sensors, mux values and calibration layout
+ * as MT8173, but six banks: big cluster (TS1), GPU (TS4), SoC (TS2, TS3) and
+ * L cluster, LL cluster and CCI (all TS2).
+ */
+#define MT6797_NUM_ZONES	6
+#define MT6797_CALIBRATION	166
+
+static const int mt6797_bank_data[MT6797_NUM_ZONES][2] = {
+	{ MT8173_TS1 },
+	{ MT8173_TS4 },
+	{ MT8173_TS2, MT8173_TS3 },
+	{ MT8173_TS2 },
+	{ MT8173_TS2 },
+	{ MT8173_TS2 },
+};
+
 /* MT2701 thermal sensor data */
 static const int mt2701_bank_data[MT2701_NUM_SENSORS] = {
 	MT2701_TS1, MT2701_TS2, MT2701_TSABB
@@ -481,6 +498,49 @@ static const int mt8365_vts_index[MT8365_NUM_SENSORS] = { VTS1, VTS2, VTS3 };
  * data, and this indeed needs the temperatures of the individual banks
  * for making better decisions.
  */
+/*
+ * The analog buffer between the sensors and the AUXADC is off after reset
+ * (TS_CON1[5:4] = 3) and nothing in the boot chain turns it on.
+ */
+static const struct mtk_thermal_data mt6797_thermal_data = {
+	.auxadc_channel = MT8173_TEMP_AUXADC_CHANNEL,
+	.num_banks = MT6797_NUM_ZONES,
+	.num_sensors = MT8173_NUM_SENSORS,
+	.vts_index = mt8173_vts_index,
+	.cali_val = MT6797_CALIBRATION,
+	.num_controller = MT8173_NUM_CONTROLLER,
+	.controller_offset = mt8173_tc_offset,
+	.need_switch_bank = true,
+	.bank_data = {
+		{
+			.num_sensors = 1,
+			.sensors = mt6797_bank_data[0],
+		}, {
+			.num_sensors = 1,
+			.sensors = mt6797_bank_data[1],
+		}, {
+			.num_sensors = 2,
+			.sensors = mt6797_bank_data[2],
+		}, {
+			.num_sensors = 1,
+			.sensors = mt6797_bank_data[3],
+		}, {
+			.num_sensors = 1,
+			.sensors = mt6797_bank_data[4],
+		}, {
+			.num_sensors = 1,
+			.sensors = mt6797_bank_data[5],
+		},
+	},
+	.msr = mt8173_msr,
+	.adcpnp = mt8173_adcpnp,
+	.sensor_mux_values = mt8173_mux_values,
+	.version = MTK_THERMAL_V1,
+	.apmixed_buffer_ctl_reg = APMIXED_SYS_TS_CON1,
+	.apmixed_buffer_ctl_mask = ~0x30,
+	.apmixed_buffer_ctl_set = 0x0,
+};
+
 static const struct mtk_thermal_data mt8173_thermal_data = {
 	.auxadc_channel = MT8173_TEMP_AUXADC_CHANNEL,
 	.num_banks = MT8173_NUM_ZONES,
@@ -845,14 +905,27 @@ static int mtk_thermal_bank_temperature(struct mtk_thermal_bank *bank)
 	return max;
 }
 
+/*
+ * LOCAL: with #thermal-sensor-cells = <1> sensor 0 is the maximum of all banks
+ * as before and sensor N the bank N - 1 alone.
+ */
+struct mtk_thermal_zone {
+	struct mtk_thermal *mt;
+	int bank;	/* -1: all */
+};
+
 static int mtk_read_temp(struct thermal_zone_device *tz, int *temperature)
 {
-	struct mtk_thermal *mt = thermal_zone_device_priv(tz);
+	struct mtk_thermal_zone *zone = thermal_zone_device_priv(tz);
+	struct mtk_thermal *mt = zone->mt;
 	int i;
 	int tempmax = INT_MIN;
 
 	for (i = 0; i < mt->conf->num_banks; i++) {
 		struct mtk_thermal_bank *bank = &mt->banks[i];
+
+		if (zone->bank >= 0 && zone->bank != i)
+			continue;
 
 		mtk_thermal_get_bank(bank);
 
@@ -1134,6 +1207,10 @@ out:
 
 static const struct of_device_id mtk_thermal_of_match[] = {
 	{
+		.compatible = "mediatek,mt6797-thermal",
+		.data = (void *)&mt6797_thermal_data,
+	},
+	{
 		.compatible = "mediatek,mt8173-thermal",
 		.data = (void *)&mt8173_thermal_data,
 	},
@@ -1198,6 +1275,7 @@ static int mtk_thermal_probe(struct platform_device *pdev)
 	struct mtk_thermal *mt;
 	u64 auxadc_phys_base, apmixed_phys_base;
 	struct thermal_zone_device *tzdev;
+	struct mtk_thermal_zone *zones;
 	void __iomem *apmixed_base, *auxadc_base;
 
 	mt = devm_kzalloc_obj(&pdev->dev, *mt);
@@ -1285,10 +1363,31 @@ static int mtk_thermal_probe(struct platform_device *pdev)
 			mtk_thermal_init_bank(mt, i, apmixed_phys_base,
 					      auxadc_phys_base, ctrl_id);
 
-	tzdev = devm_thermal_of_zone_register(&pdev->dev, 0, mt,
+	zones = devm_kcalloc(&pdev->dev, mt->conf->num_banks + 1, sizeof(*zones),
+			     GFP_KERNEL);
+	if (!zones)
+		return -ENOMEM;
+
+	zones[0].mt = mt;
+	zones[0].bank = -1;
+	tzdev = devm_thermal_of_zone_register(&pdev->dev, 0, &zones[0],
 					      &mtk_thermal_ops);
 	if (IS_ERR(tzdev))
 		return PTR_ERR(tzdev);
+
+	/* Zones for single banks are optional */
+	for (i = 0; i < mt->conf->num_banks; i++) {
+		struct thermal_zone_device *bank_tz;
+
+		zones[i + 1].mt = mt;
+		zones[i + 1].bank = i;
+		bank_tz = devm_thermal_of_zone_register(&pdev->dev, i + 1,
+							&zones[i + 1],
+							&mtk_thermal_ops);
+		if (IS_ERR(bank_tz) && PTR_ERR(bank_tz) != -ENODEV)
+			dev_warn(&pdev->dev, "zone of bank %d: %ld\n", i,
+				 PTR_ERR(bank_tz));
+	}
 
 	ret = devm_thermal_add_hwmon_sysfs(&pdev->dev, tzdev);
 	if (ret)

@@ -429,6 +429,23 @@ config AXP288_FUEL_GAUGE
 	  monitoring as well as alerts for battery over/under voltage and
 	  over/under temperature.
 
+config BATTERY_MT6351
+	tristate "MediaTek MT6351 battery voltage monitor"
+	depends on MFD_MT6397
+	help
+	  Battery voltage from the AUXADC of the MT6351 PMIC, with a charge
+	  estimate from the battery's open-circuit voltage table. It does not
+	  use the PMIC's coulomb counter.
+
+config CHARGER_MT6351_TYPE
+	tristate "MediaTek MT6351 USB charger type detection"
+	depends on MFD_MT6397
+	depends on GENERIC_PHY
+	help
+	  USB Battery Charging port detection (SDP, CDP, DCP) with the
+	  comparator of the MT6351 PMIC, offered as a USB power supply for
+	  a charger IC driver to take its input current limit from.
+
 config BATTERY_MAX17040
 	tristate "Maxim MAX17040/17041/17043 family Fuel Gauge"
 	depends on I2C && IIO
