@@ -3469,6 +3469,11 @@ Kernel parameters
 	lapic_timer_c2_ok	[X86,APIC,EARLY] trust the local apic timer
 			in C2 power state.
 
+	lcm=		[DRM,ARM64] Panel found by the MediaTek bootloader of
+			the Xiaomi Redmi Note 4 (MTK), set by the bootloader.
+			The panel driver takes its settings from it.
+			Format: <found>-<vendor driver name>
+
 	libata.dma=	[LIBATA] DMA control
 			libata.dma=0	  Disable all PATA and SATA DMA
 			libata.dma=1	  PATA and SATA Disk DMA only

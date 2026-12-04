@@ -3587,8 +3587,21 @@ static void verify_local_cpu_caps(u16 scope_mask)
 			 * Check if the CPU has this capability if it isn't
 			 * safe to have when the system doesn't.
 			 */
-			if (cpu_has_cap && !cpucap_late_cpu_permitted(caps))
+			if (cpu_has_cap && !cpucap_late_cpu_permitted(caps)) {
+				/*
+				 * LOCAL: the Cortex-A72 pair of MT6797 can only
+				 * be started late, after the regulator of its
+				 * supply has probed. Let it run without the
+				 * workarounds that only it would need.
+				 */
+				if (IS_ENABLED(CONFIG_MTK_MT6797_BIG_CLUSTER) &&
+				    !cpucap_panic_on_conflict(caps)) {
+					pr_warn("CPU%d: %s not handled on this late CPU\n",
+						smp_processor_id(), caps->desc);
+					continue;
+				}
 				break;
+			}
 		}
 	}
 

@@ -252,6 +252,30 @@ static void __init __rmem_check_for_overlap(void)
 }
 
 /**
+ * fdt_reserved_mem_rebase_names() - follow the device tree blob to its copy
+ * @old_fdt: the blob the early scan ran on
+ * @new_fdt: its copy, which stays around
+ *
+ * Regions found by the early scan keep their name as a pointer into the
+ * blob. When that blob is copied because the original goes away after boot
+ * (a built-in one in init memory), the names have to move with it, or
+ * of_reserved_mem_lookup() dereferences freed memory later.
+ */
+void __init fdt_reserved_mem_rebase_names(const void *old_fdt, const void *new_fdt)
+{
+	const char *start = old_fdt;
+	const char *end = start + fdt_totalsize(old_fdt);
+	int i;
+
+	for (i = 0; i < reserved_mem_count; i++) {
+		struct reserved_mem *rmem = &reserved_mem[i];
+
+		if (rmem->name >= start && rmem->name < end)
+			rmem->name = (const char *)new_fdt + (rmem->name - start);
+	}
+}
+
+/**
  * fdt_scan_reserved_mem_late() - Scan FDT and initialize remaining reserved
  * memory regions.
  *

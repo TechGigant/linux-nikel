@@ -17,6 +17,8 @@
 
 #include <uapi/linux/psci.h>
 
+#include <linux/soc/mediatek/mt6797-big-cluster.h>
+
 #include <asm/cpu_ops.h>
 #include <asm/errno.h>
 #include <asm/smp_plat.h>
@@ -39,9 +41,18 @@ static int __init cpu_psci_cpu_prepare(unsigned int cpu)
 static int cpu_psci_cpu_boot(unsigned int cpu)
 {
 	phys_addr_t pa_secondary_entry = __pa_symbol(secondary_entry);
-	int err = psci_ops.cpu_on(cpu_logical_map(cpu), pa_secondary_entry);
+	int err;
+
+	/* LOCAL: firmware that leaves the cluster supply to the kernel (MT6797) */
+	err = mt6797_big_cluster_pre_cpu_on(cpu);
+	if (err)
+		return err;
+
+	err = psci_ops.cpu_on(cpu_logical_map(cpu), pa_secondary_entry);
 	if (err && err != -EPERM)
 		pr_err("failed to boot CPU%d (%d)\n", cpu, err);
+	else if (!err)
+		mt6797_big_cluster_post_cpu_on(cpu);
 
 	return err;
 }
@@ -97,6 +108,7 @@ static int cpu_psci_cpu_kill(unsigned int cpu)
 		if (err == PSCI_0_2_AFFINITY_LEVEL_OFF) {
 			pr_info("CPU%d killed (polled %d ms)\n", cpu,
 				jiffies_to_msecs(jiffies - start));
+			mt6797_big_cluster_post_cpu_kill(cpu);
 			return 0;
 		}
 

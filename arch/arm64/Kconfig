@@ -418,6 +418,24 @@ config UNWIND_TABLES
 
 source "arch/arm64/Kconfig.platforms"
 
+config ARM64_BUILTIN_DTB_OVERRIDE
+	bool "LOCAL: use a built-in device tree instead of the bootloader's"
+	select GENERIC_BUILTIN_DTB
+	help
+	  For bootloaders that insist on passing their own device tree
+	  (the MT6797 LK on the Redmi Note 4 hands over the one from the
+	  boot partition, not the one appended to a RAM-booted kernel).
+	  Memory nodes, command line and initrd location are still taken
+	  from the bootloader's tree; everything else from the built-in one.
+	  The built-in tree's /chosen/bootargs, if any, are appended to the
+	  bootloader's command line.
+
+config BUILTIN_DTB_NAME
+	string "Built-in device tree name"
+	depends on ARM64_BUILTIN_DTB_OVERRIDE
+	help
+	  Path below arch/arm64/boot/dts, without the .dtb suffix.
+
 menu "Kernel Features"
 
 menu "ARM errata workarounds via the alternatives framework"

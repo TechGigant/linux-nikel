@@ -28,6 +28,7 @@
 #include <linux/proc_fs.h>
 #include <linux/memblock.h>
 #include <linux/of_fdt.h>
+#include <linux/libfdt.h>
 #include <linux/efi.h>
 #include <linux/psci.h>
 #include <linux/sched/task.h>
@@ -172,6 +173,7 @@ static void __init setup_machine_fdt(phys_addr_t dt_phys)
 	int size = 0;
 	void *dt_virt = fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL);
 	const char *name;
+	bool lk_charger_mode = false;
 
 	if (dt_virt)
 		memblock_reserve(dt_phys, size);
@@ -198,6 +200,50 @@ static void __init setup_machine_fdt(phys_addr_t dt_phys)
 
 	/* Early fixups are done, map the FDT as read-only now */
 	fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL_RO);
+
+	/*
+	 * LOCAL: LK reports a power-off charging start only in a node of the
+	 * tree it hands over (/firmware/android, "mode"), which the built-in
+	 * tree replaces below: carry it over as Android's boot mode.
+	 */
+	if (IS_ENABLED(CONFIG_ARM64_BUILTIN_DTB_OVERRIDE) && dt_virt) {
+		int fw = fdt_path_offset(initial_boot_params, "/firmware/android");
+		const char *mode = fw < 0 ? NULL :
+			fdt_getprop(initial_boot_params, fw, "mode", NULL);
+
+		if (mode)
+			pr_info("Bootloader's boot mode: %s\n", mode);
+		if (mode && !strcmp(mode, "charger"))
+			lk_charger_mode = true;
+	}
+
+	/*
+	 * LOCAL: memory layout, command line and initrd were taken from the
+	 * bootloader's tree above; everything else comes from the built-in one.
+	 */
+	if (IS_ENABLED(CONFIG_ARM64_BUILTIN_DTB_OVERRIDE) &&
+	    early_init_dt_verify(__dtb_start, __pa_symbol(__dtb_start))) {
+		const char *args;
+		int node, len;
+
+		pr_info("Using the built-in device tree\n");
+		/*
+		 * The built-in tree's bootargs are added to the bootloader's
+		 * command line: LK passes only the first 99 characters of the
+		 * boot image's own command line when it starts a partition,
+		 * and overruns its buffer when a long one comes by fastboot.
+		 */
+		node = fdt_path_offset(initial_boot_params, "/chosen");
+		args = node < 0 ? NULL :
+		       fdt_getprop(initial_boot_params, node, "bootargs", &len);
+		if (args && len > 1) {
+			strlcat(boot_command_line, " ", COMMAND_LINE_SIZE);
+			strlcat(boot_command_line, args, COMMAND_LINE_SIZE);
+		}
+		if (lk_charger_mode)
+			strlcat(boot_command_line, " androidboot.mode=charger",
+				COMMAND_LINE_SIZE);
+	}
 
 	name = of_flat_dt_get_machine_name();
 	if (!name)
@@ -278,6 +324,73 @@ u64 cpu_logical_map(unsigned int cpu)
 	return __cpu_logical_map[cpu];
 }
 
+/*
+ * DEBUG (nikel, no UART): console that writes straight into the console zone
+ * of the vendor pstore area, in persistent_ram format, from the end of
+ * paging_init() on. The vendor 3.18 kernel (TWRP) then shows it as
+ * /sys/fs/pstore/console-ramoops after a reset. Enabled with "nikel_earlyram"
+ * on the command line; use together with initcall_blacklist=ramoops_init so
+ * the real ramoops does not write to the same zone.
+ */
+#define NIKEL_PRZ_PHYS	0x444cf000UL
+#define NIKEL_PRZ_SIZE	0x10000U
+#define NIKEL_PRZ_SIG	0x43474244U	/* "DBGC" */
+
+struct nikel_prz {
+	u32 sig;
+	u32 start;
+	u32 size;
+	u8 data[];
+};
+
+static bool nikel_earlyram __initdata;
+
+static int __init nikel_earlyram_param(char *p)
+{
+	nikel_earlyram = true;
+	return 0;
+}
+early_param("nikel_earlyram", nikel_earlyram_param);
+
+static void nikel_earlyram_write(struct console *con, const char *s,
+				 unsigned int n)
+{
+	struct nikel_prz *prz = __va(NIKEL_PRZ_PHYS);
+	const u32 cap = NIKEL_PRZ_SIZE - sizeof(*prz);
+	u32 start = prz->start, size = prz->size;
+
+	while (n--) {
+		prz->data[start] = *s++;
+		if (++start == cap)
+			start = 0;
+		if (size < cap)
+			size++;
+	}
+	prz->start = start;
+	prz->size = size;
+}
+
+static struct console nikel_earlyram_console = {
+	.name = "nikelram",
+	.write = nikel_earlyram_write,
+	.flags = CON_PRINTBUFFER | CON_ENABLED | CON_ANYTIME,
+	.index = -1,
+};
+
+static void __init nikel_earlyram_init(void)
+{
+	struct nikel_prz *prz;
+
+	if (!nikel_earlyram || !memblock_is_map_memory(NIKEL_PRZ_PHYS))
+		return;
+
+	prz = __va(NIKEL_PRZ_PHYS);
+	prz->sig = NIKEL_PRZ_SIG;
+	prz->start = 0;
+	prz->size = 0;
+	register_console(&nikel_earlyram_console);
+}
+
 void __init __no_sanitize_address setup_arch(char **cmdline_p)
 {
 	setup_initial_init_mm(_text, _etext, _edata, _end);
@@ -332,14 +445,20 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	arm64_memblock_init();
 
 	paging_init();
+	nikel_earlyram_init();
 
 	acpi_table_upgrade();
 
 	/* Parse the ACPI tables for possible boot-time configuration */
 	acpi_boot_table_init();
 
-	if (acpi_disabled)
-		unflatten_device_tree();
+	if (acpi_disabled) {
+		/* The built-in tree lives in init memory: copy it */
+		if (IS_ENABLED(CONFIG_ARM64_BUILTIN_DTB_OVERRIDE))
+			unflatten_and_copy_device_tree();
+		else
+			unflatten_device_tree();
+	}
 
 	bootmem_init();
 

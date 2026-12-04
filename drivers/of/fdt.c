@@ -1321,8 +1321,13 @@ void __init unflatten_device_tree(void)
  */
 void __init unflatten_and_copy_device_tree(void)
 {
-	if (initial_boot_params)
-		initial_boot_params = copy_device_tree(initial_boot_params);
+	if (initial_boot_params) {
+		void *old_fdt = initial_boot_params;
+
+		initial_boot_params = copy_device_tree(old_fdt);
+		if (initial_boot_params)
+			fdt_reserved_mem_rebase_names(old_fdt, initial_boot_params);
+	}
 
 	unflatten_device_tree();
 }
