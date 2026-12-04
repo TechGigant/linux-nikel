@@ -23,6 +23,7 @@
 #include <linux/init.h>
 
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/fs.h>
 #include <linux/slab.h>
 #include <linux/errno.h>
@@ -142,6 +143,20 @@ struct mmc_blk_data {
 #define MMC_BLK_PART_INVALID	UINT_MAX	/* Unknown partition active */
 	int	area_type;
 
+	/*
+	 * nikel: write guard. The host's device tree node names the partitions
+	 * of the main area that may be written ("xiaomi,nikel-writable-partitions");
+	 * everything else on the card, the boot areas and raw commands included,
+	 * is refused here, below anything user space or a file system can reach.
+	 */
+	bool		wguard;
+	int		wguard_n;
+	const char	**wguard_names;
+	/* sector ranges of the named partitions, merged, taken once */
+	bool		wguard_snap;
+	int		wguard_nr;
+	struct { sector_t start, end; } wguard_range[16];
+
 	/* debugfs files (only in main mmc_blk_data) */
 	struct dentry *status_dentry;
 	struct dentry *ext_csd_dentry;
@@ -222,6 +237,7 @@ static void mmc_blk_kref_release(struct kref *ref)
 	mutex_unlock(&open_lock);
 
 	put_disk(md->disk);
+	kfree(md->wguard_names);
 	kfree(md);
 }
 
@@ -266,6 +282,10 @@ static ssize_t power_ro_lock_store(struct device *dev,
 		return count;
 
 	md = mmc_blk_get(dev_to_disk(dev));
+	if (md->wguard) {
+		count = -EPERM;
+		goto out_put;
+	}
 	mq = &md->queue;
 
 	/* Dispatch locking to the block layer */
@@ -321,6 +341,11 @@ static ssize_t force_ro_store(struct device *dev, struct device_attribute *attr,
 
 	if (kstrtoul(buf, 0, &set)) {
 		ret = -EINVAL;
+		goto out;
+	}
+
+	if (md->wguard && !set) {
+		ret = -EPERM;
 		goto out;
 	}
 
@@ -674,6 +699,9 @@ static int mmc_blk_ioctl_cmd(struct mmc_blk_data *md,
 	int err = 0, ioc_err = 0;
 	struct request *req;
 
+	if (md->wguard)
+		return -EPERM;
+
 	idata = mmc_blk_ioctl_copy_from_user(ic_ptr);
 	if (IS_ERR(idata))
 		return PTR_ERR(idata);
@@ -725,6 +753,9 @@ static int mmc_blk_ioctl_multi_cmd(struct mmc_blk_data *md,
 	__u64 num_of_cmds;
 	unsigned int i, n;
 	struct request *req;
+
+	if (md->wguard)
+		return -EPERM;
 
 	if (copy_from_user(&num_of_cmds, &user->num_of_cmds,
 			   sizeof(num_of_cmds)))
@@ -2348,12 +2379,116 @@ static int mmc_blk_wait_for_idle(struct mmc_queue *mq, struct mmc_host *host)
 	return mmc_blk_rw_wait(mq, NULL);
 }
 
+static void mmc_blk_wguard_init(struct mmc_blk_data *md, struct mmc_card *card)
+{
+	struct device_node *np = mmc_dev(card->host)->of_node;
+	int n;
+
+	if (!np || !of_property_present(np, "xiaomi,nikel-writable-partitions"))
+		return;
+	md->wguard = true;
+	n = of_property_count_strings(np, "xiaomi,nikel-writable-partitions");
+	if (n <= 0)
+		return;
+	md->wguard_names = kcalloc(n, sizeof(*md->wguard_names), GFP_KERNEL);
+	if (!md->wguard_names)
+		return;		/* guard stays on with an empty list */
+	if (of_property_read_string_array(np, "xiaomi,nikel-writable-partitions",
+					  md->wguard_names, n) == n)
+		md->wguard_n = n;
+}
+
+/*
+ * The writable ranges are taken from the partition table once, at the first
+ * write: a later change of the table (BLKPG) cannot move them. Neighbouring
+ * partitions are merged, because the block layer may merge requests across
+ * the boundary of two of them.
+ */
+static void mmc_blk_wguard_snapshot(struct mmc_blk_data *md)
+{
+	struct block_device *part;
+	unsigned long idx;
+	int i, j, n = 0;
+
+	rcu_read_lock();
+	xa_for_each(&md->disk->part_tbl, idx, part) {
+		const char *name;
+
+		if (!bdev_is_partition(part) || !part->bd_meta_info)
+			continue;
+		name = (const char *)part->bd_meta_info->volname;
+		for (i = 0; i < md->wguard_n; i++)
+			if (!strcmp(name, md->wguard_names[i]))
+				break;
+		if (i == md->wguard_n || n == ARRAY_SIZE(md->wguard_range))
+			continue;
+		md->wguard_range[n].start = part->bd_start_sect;
+		md->wguard_range[n].end = part->bd_start_sect + bdev_nr_sectors(part);
+		n++;
+	}
+	rcu_read_unlock();
+
+	/* partitions come in table order, not necessarily in disk order */
+	for (i = 0; i < n; i++) {
+		for (j = 0; j < n; j++) {
+			if (i == j || md->wguard_range[i].end != md->wguard_range[j].start)
+				continue;
+			md->wguard_range[i].end = md->wguard_range[j].end;
+			md->wguard_range[j] = md->wguard_range[--n];
+			i = -1;
+			break;
+		}
+	}
+	md->wguard_nr = n;
+	md->wguard_snap = true;
+}
+
+static bool mmc_blk_wguard_allows(struct mmc_blk_data *md, struct request *req)
+{
+	sector_t start = blk_rq_pos(req), end = start + blk_rq_sectors(req);
+	int i;
+
+	if (md->area_type != MMC_BLK_DATA_AREA_MAIN || !md->wguard_n)
+		return false;
+
+	if (!md->wguard_snap) {
+		mutex_lock(&block_mutex);
+		if (!md->wguard_snap)
+			mmc_blk_wguard_snapshot(md);
+		mutex_unlock(&block_mutex);
+	}
+
+	for (i = 0; i < md->wguard_nr; i++)
+		if (start >= md->wguard_range[i].start && end <= md->wguard_range[i].end)
+			return true;
+
+	return false;
+}
+
 enum mmc_issued mmc_blk_mq_issue_rq(struct mmc_queue *mq, struct request *req)
 {
 	struct mmc_blk_data *md = mq->blkdata;
 	struct mmc_card *card = md->queue.card;
 	struct mmc_host *host = card->host;
 	int ret;
+
+	if (md->wguard) {
+		switch (req_op(req)) {
+		case REQ_OP_WRITE:
+		case REQ_OP_DISCARD:
+		case REQ_OP_SECURE_ERASE:
+		case REQ_OP_WRITE_ZEROES:
+			if (mmc_blk_wguard_allows(md, req))
+				break;
+			pr_warn_ratelimited("%s: write to a protected area refused (sector %llu, %u sectors)\n",
+					    req->q->disk->disk_name,
+					    (unsigned long long)blk_rq_pos(req),
+					    blk_rq_sectors(req));
+			return MMC_REQ_FAILED_TO_START;
+		default:
+			break;
+		}
+	}
 
 	ret = mmc_blk_part_switch(card, md->part_type);
 	if (ret)
@@ -2511,6 +2646,7 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	}
 
 	md->area_type = area_type;
+	mmc_blk_wguard_init(md, card);
 
 	/*
 	 * Set the read-only status based on the supported commands
@@ -2590,6 +2726,7 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	put_disk(md->disk);
 	blk_mq_free_tag_set(&md->queue.tag_set);
  err_kfree:
+	kfree(md->wguard_names);
 	kfree(md);
  out:
 	ida_free(&mmc_blk_ida, devidx);
@@ -2786,6 +2923,9 @@ static int mmc_route_rpmb_frames(struct device *dev, u8 *req,
 
 	if (IS_ERR(md->queue.card))
 		return PTR_ERR(md->queue.card);
+
+	if (md->wguard)
+		return -EPERM;
 
 	if (req_len < RPMB_FRAME_SIZE)
 		return -EINVAL;
