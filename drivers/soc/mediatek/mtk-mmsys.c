@@ -14,6 +14,7 @@
 #include <linux/soc/mediatek/mtk-mmsys.h>
 
 #include "mtk-mmsys.h"
+#include "mt6797-mmsys.h"
 #include "mt8167-mmsys.h"
 #include "mt8173-mmsys.h"
 #include "mt8183-mmsys.h"
@@ -51,6 +52,10 @@ static const struct mtk_mmsys_driver_data mt6795_mmsys_driver_data = {
 
 static const struct mtk_mmsys_driver_data mt6797_mmsys_driver_data = {
 	.clk_driver = "clk-mt6797-mm",
+	.routes = mmsys_mt6797_routing_table,
+	.num_routes = ARRAY_SIZE(mmsys_mt6797_routing_table),
+	.takeover_rst_offset = MT6797_MMSYS_SW0_RST_B,
+	.takeover_rst_mask = MT6797_MMSYS_TAKEOVER_RST,
 };
 
 static const struct mtk_mmsys_driver_data mt8167_mmsys_driver_data = {
@@ -156,6 +161,7 @@ struct mtk_mmsys {
 	struct platform_device *clks_pdev;
 	struct platform_device *drm_pdev;
 	spinlock_t lock; /* protects mmsys_sw_rst_b reg */
+	bool takeover_done;
 	struct reset_controller_dev rcdev;
 	struct cmdq_client_reg cmdq_base;
 };
@@ -189,6 +195,16 @@ void mtk_mmsys_ddp_connect(struct device *dev,
 	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
 	const struct mtk_mmsys_routes *routes = mmsys->data->routes;
 	int i;
+
+	if (mmsys->data->takeover_rst_mask && !mmsys->takeover_done) {
+		mtk_mmsys_update_bits(mmsys, mmsys->data->takeover_rst_offset,
+				      mmsys->data->takeover_rst_mask, 0, NULL);
+		usleep_range(20, 50);
+		mtk_mmsys_update_bits(mmsys, mmsys->data->takeover_rst_offset,
+				      mmsys->data->takeover_rst_mask,
+				      mmsys->data->takeover_rst_mask, NULL);
+		mmsys->takeover_done = true;
+	}
 
 	for (i = 0; i < mmsys->data->num_routes; i++)
 		if (cur == routes[i].from_comp && next == routes[i].to_comp)

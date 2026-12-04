@@ -125,6 +125,9 @@ struct scp_domain_data {
 	int ctl_offs;
 	u32 sram_pdn_bits;
 	u32 sram_pdn_ack_bits;
+	/* Set when the SRAM bits are not in the domain's control register */
+	int sram_pdn_offs;
+	int sram_ack_offs;
 	u32 bus_prot_mask;
 	enum clk_id clk_id[MAX_CLKS];
 	u8 caps;
@@ -232,13 +235,19 @@ static int scpsys_clk_enable(struct clk *clk[], int max_num)
 
 static int scpsys_sram_enable(struct scp_domain *scpd, void __iomem *ctl_addr)
 {
+	void __iomem *pdn_addr = ctl_addr;
 	u32 val;
 	u32 pdn_ack = scpd->data->sram_pdn_ack_bits;
 	int tmp;
 
-	val = readl(ctl_addr);
+	if (scpd->data->sram_pdn_offs)
+		pdn_addr = scpd->scp->base + scpd->data->sram_pdn_offs;
+	if (scpd->data->sram_ack_offs)
+		ctl_addr = scpd->scp->base + scpd->data->sram_ack_offs;
+
+	val = readl(pdn_addr);
 	val &= ~scpd->data->sram_pdn_bits;
-	writel(val, ctl_addr);
+	writel(val, pdn_addr);
 
 	/* Either wait until SRAM_PDN_ACK all 0 or have a force wait */
 	if (MTK_SCPD_CAPS(scpd, MTK_SCPD_FWAIT_SRAM)) {
@@ -262,13 +271,19 @@ static int scpsys_sram_enable(struct scp_domain *scpd, void __iomem *ctl_addr)
 
 static int scpsys_sram_disable(struct scp_domain *scpd, void __iomem *ctl_addr)
 {
+	void __iomem *pdn_addr = ctl_addr;
 	u32 val;
 	u32 pdn_ack = scpd->data->sram_pdn_ack_bits;
 	int tmp;
 
-	val = readl(ctl_addr);
+	if (scpd->data->sram_pdn_offs)
+		pdn_addr = scpd->scp->base + scpd->data->sram_pdn_offs;
+	if (scpd->data->sram_ack_offs)
+		ctl_addr = scpd->scp->base + scpd->data->sram_ack_offs;
+
+	val = readl(pdn_addr);
 	val |= scpd->data->sram_pdn_bits;
-	writel(val, ctl_addr);
+	writel(val, pdn_addr);
 
 	/* Either wait until SRAM_PDN_ACK all 1 or 0 */
 	return readl_poll_timeout(ctl_addr, tmp,
@@ -466,6 +481,10 @@ static struct scp *init_scp(struct platform_device *pdev,
 		struct scp_domain *scpd = &scp->domains[i];
 		const struct scp_domain_data *data = &scp_domain_data[i];
 
+		/* Holes in the table: domain IDs the driver has no data for */
+		if (!data->name)
+			continue;
+
 		scpd->supply = devm_regulator_get_optional(&pdev->dev, data->name);
 		if (IS_ERR(scpd->supply)) {
 			if (PTR_ERR(scpd->supply) == -ENODEV)
@@ -483,6 +502,9 @@ static struct scp *init_scp(struct platform_device *pdev,
 		struct scp_domain *scpd = &scp->domains[i];
 		struct generic_pm_domain *genpd = &scpd->genpd;
 		const struct scp_domain_data *data = &scp_domain_data[i];
+
+		if (!data->name)
+			continue;
 
 		pd_data->domains[i] = genpd;
 		scpd->scp = scp;
@@ -521,6 +543,9 @@ static void mtk_register_power_domains(struct platform_device *pdev,
 		struct scp_domain *scpd = &scp->domains[i];
 		struct generic_pm_domain *genpd = &scpd->genpd;
 		bool on;
+
+		if (!scpd->data)
+			continue;
 
 		/*
 		 * Initially turn on all domains to make the domains usable
@@ -790,7 +815,8 @@ static const struct scp_domain_data scp_domain_data_mt6797[] = {
 		.ctl_offs = 0x314,
 		.sram_pdn_bits = GENMASK(11, 8),
 		.sram_pdn_ack_bits = GENMASK(15, 12),
-		.clk_id = {CLK_NONE},
+		/* The SRAM acknowledge needs the 26 MHz audio clock */
+		.clk_id = {CLK_AUDIO},
 	},
 	[MT6797_POWER_DOMAIN_MFG_ASYNC] = {
 		.name = "mfg_async",
@@ -798,6 +824,57 @@ static const struct scp_domain_data scp_domain_data_mt6797[] = {
 		.ctl_offs = 0x334,
 		.sram_pdn_bits = 0,
 		.sram_pdn_ack_bits = 0,
+		.clk_id = {CLK_MFG},
+	},
+	/*
+	 * The GPU domains keep their SRAM power-down acknowledge bits (and
+	 * MFG its power-down bits too) in MFG_SRAM_CON at 0x33c.
+	 */
+	[MT6797_POWER_DOMAIN_MFG] = {
+		.name = "mfg",
+		.sta_mask = BIT(12),
+		.ctl_offs = 0x338,
+		.sram_pdn_bits = GENMASK(1, 0),
+		.sram_pdn_ack_bits = GENMASK(17, 16),
+		.sram_pdn_offs = 0x33c,
+		.sram_ack_offs = 0x33c,
+		.bus_prot_mask = BIT(21) | BIT(23),
+		.clk_id = {CLK_MFG},
+	},
+	[MT6797_POWER_DOMAIN_MFG_CORE0] = {
+		.name = "mfg_core0",
+		.sta_mask = BIT(11),
+		.ctl_offs = 0x340,
+		.sram_pdn_bits = BIT(8),
+		.sram_pdn_ack_bits = BIT(20),
+		.sram_ack_offs = 0x33c,
+		.clk_id = {CLK_MFG},
+	},
+	[MT6797_POWER_DOMAIN_MFG_CORE1] = {
+		.name = "mfg_core1",
+		.sta_mask = BIT(10),
+		.ctl_offs = 0x344,
+		.sram_pdn_bits = BIT(8),
+		.sram_pdn_ack_bits = BIT(21),
+		.sram_ack_offs = 0x33c,
+		.clk_id = {CLK_MFG},
+	},
+	[MT6797_POWER_DOMAIN_MFG_CORE2] = {
+		.name = "mfg_core2",
+		.sta_mask = BIT(9),
+		.ctl_offs = 0x348,
+		.sram_pdn_bits = BIT(8),
+		.sram_pdn_ack_bits = BIT(22),
+		.sram_ack_offs = 0x33c,
+		.clk_id = {CLK_MFG},
+	},
+	[MT6797_POWER_DOMAIN_MFG_CORE3] = {
+		.name = "mfg_core3",
+		.sta_mask = BIT(8),
+		.ctl_offs = 0x34c,
+		.sram_pdn_bits = BIT(8),
+		.sram_pdn_ack_bits = BIT(23),
+		.sram_ack_offs = 0x33c,
 		.clk_id = {CLK_MFG},
 	},
 	[MT6797_POWER_DOMAIN_MJC] = {
@@ -818,6 +895,11 @@ static const struct scp_subdomain scp_subdomain_mt6797[] = {
 	{MT6797_POWER_DOMAIN_MM, MT6797_POWER_DOMAIN_ISP},
 	{MT6797_POWER_DOMAIN_MM, MT6797_POWER_DOMAIN_VENC},
 	{MT6797_POWER_DOMAIN_MM, MT6797_POWER_DOMAIN_MJC},
+	{MT6797_POWER_DOMAIN_MFG_ASYNC, MT6797_POWER_DOMAIN_MFG},
+	{MT6797_POWER_DOMAIN_MFG, MT6797_POWER_DOMAIN_MFG_CORE0},
+	{MT6797_POWER_DOMAIN_MFG, MT6797_POWER_DOMAIN_MFG_CORE1},
+	{MT6797_POWER_DOMAIN_MFG, MT6797_POWER_DOMAIN_MFG_CORE2},
+	{MT6797_POWER_DOMAIN_MFG, MT6797_POWER_DOMAIN_MFG_CORE3},
 };
 
 /*

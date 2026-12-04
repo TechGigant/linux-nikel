@@ -5,6 +5,13 @@
 menu "MediaTek SoC drivers"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 
+config MTK_MT6797_BIG_CLUSTER
+	bool "LOCAL: MT6797 Cortex-A72 cluster power sequencing"
+	depends on ARCH_MEDIATEK && ARM64 && REGULATOR
+	help
+	  Powers the supply of the Cortex-A72 cluster of MT6797 before PSCI
+	  CPU_ON, which the vendor firmware expects the kernel to do.
+
 config MTK_CMDQ
 	tristate "MediaTek CMDQ Support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

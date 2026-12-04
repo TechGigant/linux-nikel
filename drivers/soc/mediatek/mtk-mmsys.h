@@ -145,6 +145,12 @@ struct mtk_mmsys_driver_data {
 	const u8 *rst_tb;
 	const u32 num_resets;
 	const bool is_vppsys;
+	/*
+	 * Blocks to reset once before the first path is connected, where the
+	 * bootloader leaves its own display path running.
+	 */
+	const u16 takeover_rst_offset;
+	const u32 takeover_rst_mask;
 	const u8 vsync_len;
 };
 
