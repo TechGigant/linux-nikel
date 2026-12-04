@@ -270,4 +270,14 @@
 #define	CLK_VENC_3				4
 #define	CLK_VENC_NR				5
 
+/* CAM_SYS */
+#define	CLK_CAM_LARB2				0
+#define	CLK_CAM_CAMSYS				1
+#define	CLK_CAM_CAMTG				2
+#define	CLK_CAM_SENINF				3
+#define	CLK_CAM_CAMSV0				4
+#define	CLK_CAM_CAMSV1				5
+#define	CLK_CAM_CAMSV2				6
+#define	CLK_CAM_NR				7
+
 #endif /* _DT_BINDINGS_CLK_MT6797_H */

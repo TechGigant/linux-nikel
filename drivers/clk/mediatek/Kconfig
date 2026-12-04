@@ -355,6 +355,12 @@ config COMMON_CLK_MT6797_MMSYS
 	help
 	  This driver supports MediaTek MT6797 mmsys clocks.
 
+config COMMON_CLK_MT6797_CAMSYS
+	tristate "Clock driver for MediaTek MT6797 camsys"
+	depends on COMMON_CLK_MT6797
+	help
+	  This driver supports MediaTek MT6797 camsys clocks.
+
 config COMMON_CLK_MT6797_IMGSYS
 	tristate "Clock driver for MediaTek MT6797 imgsys"
 	depends on COMMON_CLK_MT6797

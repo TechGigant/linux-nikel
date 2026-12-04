@@ -10,6 +10,7 @@
 #include "clk-gate.h"
 #include "clk-mtk.h"
 #include "clk-pll.h"
+#include "reset.h"
 
 #include <dt-bindings/clock/mt6797-clk.h>
 
@@ -333,7 +334,13 @@ static const struct mtk_composite top_muxes[] = {
 	MUX_GATE(CLK_TOP_MUX_PWM, "pwm_sel", pwm_parents, 0x0050, 0, 3, 7),
 	MUX_GATE(CLK_TOP_MUX_VDEC, "vdec_sel", vdec_parents, 0x0050, 8, 3, 15),
 	MUX_GATE(CLK_TOP_MUX_VENC, "venc_sel", venc_parents, 0x0050, 16, 2, 23),
-	MUX_GATE(CLK_TOP_MUX_MFG, "mfg_sel", mfg_parents, 0x0050, 24, 2, 31),
+	/*
+	 * The GPU clock is scaled through MFGPLL. Without NO_REPARENT a rate
+	 * request can pick syspll_d3 or univpll_d3 and retune the PLL the
+	 * whole SoC runs from.
+	 */
+	MUX_GATE_FLAGS(CLK_TOP_MUX_MFG, "mfg_sel", mfg_parents, 0x0050, 24, 2,
+		       31, CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT),
 	MUX_GATE(CLK_TOP_MUX_CAMTG, "camtg_sel", camtg, 0x0060, 0, 2, 7),
 	MUX_GATE(CLK_TOP_MUX_UART, "uart_sel", uart_parents, 0x0060, 8, 1, 15),
 	MUX_GATE(CLK_TOP_MUX_SPI, "spi_sel", spi_parents, 0x0060, 16, 2, 23),
@@ -567,6 +574,17 @@ static void mtk_infrasys_init_early(struct device_node *node)
 CLK_OF_DECLARE_DRIVER(mtk_infra, "mediatek,mt6797-infracfg",
 		      mtk_infrasys_init_early);
 
+/* INFRA_GLOBALCON_RST0 (set) / RST1 (clear); bit 0 is the PMIC wrapper */
+static u16 infra_rst_ofs[] = {
+	0x140,
+};
+
+static const struct mtk_clk_rst_desc infra_rst_desc = {
+	.version = MTK_RST_SET_CLR,
+	.rst_bank_ofs = infra_rst_ofs,
+	.rst_bank_nr = ARRAY_SIZE(infra_rst_ofs),
+};
+
 static int mtk_infrasys_init(struct platform_device *pdev)
 {
 	int i;
@@ -585,8 +603,14 @@ static int mtk_infrasys_init(struct platform_device *pdev)
 
 	mtk_clk_register_gates(&pdev->dev, node, infra_clks,
 			       ARRAY_SIZE(infra_clks), infra_clk_data);
-	mtk_clk_register_factors(infra_fixed_divs, ARRAY_SIZE(infra_fixed_divs),
-				 infra_clk_data);
+	/* The early init has usually registered the dividers already */
+	if (IS_ERR_OR_NULL(infra_clk_data->hws[CLK_INFRA_13M]))
+		mtk_clk_register_factors(infra_fixed_divs,
+					 ARRAY_SIZE(infra_fixed_divs),
+					 infra_clk_data);
+
+	if (mtk_register_reset_controller_with_dev(&pdev->dev, &infra_rst_desc))
+		dev_warn(&pdev->dev, "failed to register the reset controller\n");
 
 	return of_clk_add_hw_provider(node, of_clk_hw_onecell_get,
 				      infra_clk_data);
@@ -623,13 +647,28 @@ static int mtk_infrasys_init(struct platform_device *pdev)
 			_pd_reg, _pd_shift, _tuner_reg, _pcw_reg, _pcw_shift, \
 			NULL)
 
+/*
+ * The vendor kernel runs MFGPLL with /4 from 250 MHz up and /8 below on this
+ * chip grade. Seen on the Redmi Note 4: a rate change that would switch to
+ * /2 (anything from 500 MHz up with the default choice) leaves the register
+ * unchanged, with /4 every rate up to 700 MHz is taken.
+ */
+static const struct mtk_pll_div_table mfgpll_div_table[] = {
+	{ .div = 0, .freq = MT6797_PLL_FMAX },
+	{ .div = 1, .freq = MT6797_PLL_FMAX },
+	{ .div = 2, .freq = MT6797_PLL_FMAX },
+	{ .div = 3, .freq = 250000000 },
+	{ .div = 4, .freq = 125000000 },
+	{ } /* sentinel */
+};
+
 static const struct mtk_pll_data plls[] = {
 	PLL(CLK_APMIXED_MAINPLL, "mainpll", 0x0220, 0x022C, 0xF0000100, PLL_AO,
 	    21, 0x220, 4, 0x0, 0x224, 0),
 	PLL(CLK_APMIXED_UNIVPLL, "univpll", 0x0230, 0x023C, 0xFE000010, 0, 7,
 	    0x230, 4, 0x0, 0x234, 14),
-	PLL(CLK_APMIXED_MFGPLL, "mfgpll", 0x0240, 0x024C, 0x00000100, 0, 21,
-	    0x244, 24, 0x0, 0x244, 0),
+	PLL_B(CLK_APMIXED_MFGPLL, "mfgpll", 0x0240, 0x024C, 0x00000100, 0, 21,
+	      0x244, 24, 0x0, 0x244, 0, mfgpll_div_table),
 	PLL(CLK_APMIXED_MSDCPLL, "msdcpll", 0x0250, 0x025C, 0x00000120, 0, 21,
 	    0x250, 4, 0x0, 0x254, 0),
 	PLL(CLK_APMIXED_IMGPLL, "imgpll", 0x0260, 0x026C, 0x00000120, 0, 21,
