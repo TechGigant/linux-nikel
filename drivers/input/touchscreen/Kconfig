@@ -383,6 +383,22 @@ config TOUCHSCREEN_FUJITSU
 	  To compile this driver as a module, choose M here: the
 	  module will be called fujitsu-ts.
 
+config TOUCHSCREEN_NIKEL_PROBER
+	tristate "Touch controller prober for the Xiaomi Redmi Note 4 (MTK)"
+	depends on I2C && OF
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	select OF_DYNAMIC
+	help
+	  Say Y here on the Xiaomi Redmi Note 4 (MTK, "nikel"). Its units
+	  have one of three touch controllers; this driver finds out which
+	  one and enables its device tree node, so that only the driver of
+	  the controller fitted probes. Also enable the drivers for all of
+	  them: TOUCHSCREEN_EDT_FT5X06, TOUCHSCREEN_ATMEL_MXT and
+	  TOUCHSCREEN_GOODIX.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called nikel-ts-prober.
+
 config TOUCHSCREEN_GOODIX
 	tristate "Goodix I2C touchscreen"
 	depends on I2C

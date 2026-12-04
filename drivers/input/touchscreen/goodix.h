@@ -29,6 +29,10 @@
 
 #define GOODIX_REG_COMMAND			0x8040
 #define GOODIX_CMD_SCREEN_OFF			0x05
+#define GOODIX_CMD_DOZE				0x08
+#define GOODIX_REG_COMMAND_CHECK		0x8046
+#define GOODIX_REG_GESTURE			0x814b
+#define GOODIX_GESTURE_DOUBLE_TAP		0xc0
 
 #define GOODIX_REG_SW_WDT			0x8041
 
@@ -103,6 +107,11 @@ struct goodix_ts_data {
 	u8 main_clk[GOODIX_MAIN_CLK_LEN];
 	int bak_ref_len;
 	u8 *bak_ref;
+	bool sleeping;	/* protected by the input device's mutex */
+	/* LOCAL: double tap to wake, see goodix_enter_doze() */
+	struct input_dev *input_wake;
+	bool dt2w;
+	bool dozing;
 };
 
 int goodix_i2c_read(struct i2c_client *client, u16 reg, u8 *buf, int len);

@@ -125,6 +125,17 @@ config LEDS_S2M_FLASH
 	  dedicated for every physical LED. The LEDs can be controlled in flash
 	  and torch modes.
 
+config LEDS_LM3643
+	tristate "LED support for the TI LM3643 (LOCAL)"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  This option enables support for the TI LM3643 dual-output 1.5 A
+	  flash LED driver, controlled over I2C.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called leds-lm3643.
+
 config LEDS_SGM3140
 	tristate "LED support for the SGM3140"
 	depends on V4L2_FLASH_LED_CLASS || !V4L2_FLASH_LED_CLASS

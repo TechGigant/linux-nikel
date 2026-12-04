@@ -21,6 +21,7 @@
 #include <linux/interrupt.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
+#include <linux/input/touch-overlay.h>
 #include <linux/input/touchscreen.h>
 #include <linux/irq.h>
 #include <linux/kernel.h>
@@ -62,6 +63,14 @@
 #define WORK_REGISTER_OPMODE		0x3c
 #define FACTORY_REGISTER_OPMODE		0x01
 #define PMOD_REGISTER_OPMODE		0xa5
+
+/* LOCAL: FocalTech FT5x46 gesture mode, as the vendor driver uses it */
+#define FT_REG_GESTURE_EN		0xd0
+#define FT_REG_GESTURE_ID		0xd3
+#define FT_GESTURE_DOUBLE_TAP		0x24
+#define FT_GESTURE_RETRIES		10
+#define FT_REG_CHIP_ID			0xa3
+#define FT_CHIP_ID_FT5X46		0x54
 
 #define TOUCH_EVENT_DOWN		0x00
 #define TOUCH_EVENT_UP			0x01
@@ -146,6 +155,14 @@ struct edt_ft5x06_ts_data {
 	enum edt_ver version;
 	unsigned int crc_errors;
 	unsigned int header_errors;
+
+	struct list_head touch_overlay_list;
+
+	/* LOCAL: double tap to wake; protected by the input device's mutex */
+	struct input_dev *input_wake;
+	bool dt2w;
+	bool dozing;
+	bool sleeping;
 };
 
 struct edt_i2c_chip_data {
@@ -295,6 +312,83 @@ static const struct regmap_config edt_M06_i2c_regmap_config = {
 	.write = edt_M06_i2c_write,
 };
 
+/*
+ * With a touch overlay, contacts on a button segment become key events and
+ * contacts outside the touchscreen segment are dropped. Slots that are not
+ * reported in a frame are released by input_mt_sync_frame(), so lift-off
+ * events need no handling here.
+ */
+static void edt_ft5x06_report_overlay(struct edt_ft5x06_ts_data *tsdata,
+				      int id, int type, int x, int y)
+{
+	struct input_mt_pos pos;
+
+	if (type == TOUCH_EVENT_UP)
+		return;
+
+	touchscreen_set_mt_pos(&pos, &tsdata->prop, x, y);
+	if (touch_overlay_process_contact(&tsdata->touch_overlay_list,
+					  tsdata->input, &pos, id))
+		return;
+
+	input_mt_slot(tsdata->input, id);
+	input_mt_report_slot_state(tsdata->input, MT_TOOL_FINGER, true);
+	input_report_abs(tsdata->input, ABS_MT_POSITION_X, pos.x);
+	input_report_abs(tsdata->input, ABS_MT_POSITION_Y, pos.y);
+}
+
+/*
+ * LOCAL: in the gesture mode the controller keeps scanning slowly and raises
+ * its interrupt for a recognised gesture only. Register 0xd0 switches the
+ * mode, 0xd1/0xd2/0xd5..0xd8 enable the gestures; 0xd3 holds the code of
+ * the last one. The vendor driver enables all of them and acts on the
+ * double tap only.
+ */
+static int edt_ft5x06_enter_gesture(struct edt_ft5x06_ts_data *tsdata)
+{
+	static const u8 masks[] = { 0xd1, 0xd2, 0xd5, 0xd6, 0xd7, 0xd8 };
+	unsigned int val;
+	int retries;
+	int error;
+	int i;
+
+	for (retries = 0; retries < FT_GESTURE_RETRIES; retries++) {
+		error = regmap_write(tsdata->regmap, FT_REG_GESTURE_EN, 1);
+		for (i = 0; !error && i < ARRAY_SIZE(masks); i++)
+			error = regmap_write(tsdata->regmap, masks[i], 0xff);
+		usleep_range(10000, 11000);
+
+		if (!error &&
+		    !regmap_read(tsdata->regmap, FT_REG_GESTURE_EN, &val) &&
+		    val == 1)
+			return 0;
+	}
+
+	return error ?: -EIO;
+}
+
+static void edt_ft5x06_gesture_event(struct edt_ft5x06_ts_data *tsdata)
+{
+	unsigned int val = 0;
+	unsigned int id = 0;
+	int error;
+
+	/* Right after a system resume the bus may not answer yet: wake anyway */
+	error = regmap_read(tsdata->regmap, FT_REG_GESTURE_EN, &val);
+	if (!error && val != 1)
+		return;
+	if (!error)
+		error = regmap_read(tsdata->regmap, FT_REG_GESTURE_ID, &id);
+
+	if (error || id == FT_GESTURE_DOUBLE_TAP) {
+		pm_wakeup_event(&tsdata->client->dev, 1000);
+		input_report_key(tsdata->input_wake, KEY_WAKEUP, 1);
+		input_sync(tsdata->input_wake);
+		input_report_key(tsdata->input_wake, KEY_WAKEUP, 0);
+		input_sync(tsdata->input_wake);
+	}
+}
+
 static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 {
 	struct edt_ft5x06_ts_data *tsdata = dev_id;
@@ -302,6 +396,11 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 	u8 rdbuf[63];
 	int i, type, x, y, id;
 	int error;
+
+	if (READ_ONCE(tsdata->dozing)) {
+		edt_ft5x06_gesture_event(tsdata);
+		return IRQ_HANDLED;
+	}
 
 	memset(rdbuf, 0, sizeof(rdbuf));
 	error = regmap_bulk_read(tsdata->regmap, tsdata->tdata_cmd, rdbuf,
@@ -334,6 +433,11 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 		if (id >= tsdata->max_support_points)
 			continue;
 
+		if (!list_empty(&tsdata->touch_overlay_list)) {
+			edt_ft5x06_report_overlay(tsdata, id, type, x, y);
+			continue;
+		}
+
 		input_mt_slot(tsdata->input, id);
 		if (input_mt_report_slot_state(tsdata->input, MT_TOOL_FINGER,
 					       type != TOUCH_EVENT_UP))
@@ -341,7 +445,13 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 					       x, y, true);
 	}
 
-	input_mt_report_pointer_emulation(tsdata->input, true);
+	if (!list_empty(&tsdata->touch_overlay_list)) {
+		touch_overlay_sync_frame(&tsdata->touch_overlay_list,
+					 tsdata->input);
+		input_mt_sync_frame(tsdata->input);
+	} else {
+		input_mt_report_pointer_emulation(tsdata->input, true);
+	}
 	input_sync(tsdata->input);
 
 out:
@@ -554,6 +664,37 @@ static ssize_t crc_errors_show(struct device *dev,
 
 static DEVICE_ATTR_RO(crc_errors);
 
+/* LOCAL: takes effect the next time the controller is put to sleep */
+static ssize_t double_tap_wake_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct edt_ft5x06_ts_data *tsdata = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", tsdata->dt2w);
+}
+
+static ssize_t double_tap_wake_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct edt_ft5x06_ts_data *tsdata = dev_get_drvdata(dev);
+	bool on;
+	int error;
+
+	error = kstrtobool(buf, &on);
+	if (error)
+		return error;
+
+	if (!tsdata->input_wake)
+		return -ENODEV;
+
+	tsdata->dt2w = on;
+	device_set_wakeup_enable(dev, on);
+
+	return count;
+}
+static DEVICE_ATTR_RW(double_tap_wake);
+
 static struct attribute *edt_ft5x06_attrs[] = {
 	&edt_ft5x06_attr_gain.dattr.attr,
 	&edt_ft5x06_attr_offset.dattr.attr,
@@ -565,6 +706,7 @@ static struct attribute *edt_ft5x06_attrs[] = {
 	&dev_attr_fw_version.attr,
 	&dev_attr_header_errors.attr,
 	&dev_attr_crc_errors.attr,
+	&dev_attr_double_tap_wake.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(edt_ft5x06);
@@ -1113,6 +1255,9 @@ static void edt_ft5x06_disable_regulators(void *arg)
 	regulator_disable(data->iovcc);
 }
 
+static int edt_ft5x06_input_open(struct input_dev *input);
+static void edt_ft5x06_input_close(struct input_dev *input);
+
 static int edt_ft5x06_ts_probe(struct i2c_client *client)
 {
 	const struct i2c_device_id *id = i2c_client_get_device_id(client);
@@ -1121,6 +1266,8 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 	unsigned int val;
 	struct input_dev *input;
 	unsigned long irq_flags;
+	unsigned int mt_flags = INPUT_MT_DIRECT;
+	unsigned int chip_id = 0;
 	int error;
 	u32 report_rate;
 
@@ -1290,18 +1437,48 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 		"Model \"%s\", Rev. \"%s\", %dx%d sensors\n",
 		tsdata->name, tsdata->fw_version, tsdata->num_x, tsdata->num_y);
 
-	input->name = tsdata->name;
+	/*
+	 * LOCAL: the FT5x46 family gets a fixed name, for the key maps of
+	 * userspace; the model string of a generic FocalTech part is a guess
+	 * built from the panel vendor's ID.
+	 */
+	if (tsdata->version == GENERIC_FT)
+		regmap_read(tsdata->regmap, FT_REG_CHIP_ID, &chip_id);
+	if (chip_id == FT_CHIP_ID_FT5X46)
+		input->name = "FocalTech FT5x46 Touchscreen";
+	else
+		input->name = tsdata->name;
 	input->id.bustype = BUS_I2C;
+	input->open = edt_ft5x06_input_open;
+	input->close = edt_ft5x06_input_close;
+	input_set_drvdata(input, tsdata);
 
-	input_set_abs_params(input, ABS_MT_POSITION_X,
-			     0, tsdata->num_x * 64 - 1, 0, 0);
-	input_set_abs_params(input, ABS_MT_POSITION_Y,
-			     0, tsdata->num_y * 64 - 1, 0, 0);
+	INIT_LIST_HEAD(&tsdata->touch_overlay_list);
+	error = touch_overlay_map(&tsdata->touch_overlay_list, input);
+	if (error)
+		return error;
+
+	if (touch_overlay_mapped_touchscreen(&tsdata->touch_overlay_list)) {
+		u16 max_x, max_y;
+
+		touch_overlay_get_touchscreen_abs(&tsdata->touch_overlay_list,
+						  &max_x, &max_y);
+		input_set_abs_params(input, ABS_MT_POSITION_X, 0, max_x, 0, 0);
+		input_set_abs_params(input, ABS_MT_POSITION_Y, 0, max_y, 0, 0);
+	} else {
+		input_set_abs_params(input, ABS_MT_POSITION_X,
+				     0, tsdata->num_x * 64 - 1, 0, 0);
+		input_set_abs_params(input, ABS_MT_POSITION_Y,
+				     0, tsdata->num_y * 64 - 1, 0, 0);
+	}
 
 	touchscreen_parse_properties(input, true, &tsdata->prop);
 
+	if (!list_empty(&tsdata->touch_overlay_list))
+		mt_flags |= INPUT_MT_DROP_UNUSED;
+
 	error = input_mt_init_slots(input, tsdata->max_support_points,
-				    INPUT_MT_DIRECT);
+				    mt_flags);
 	if (error) {
 		dev_err(&client->dev, "Unable to init MT slots.\n");
 		return error;
@@ -1324,6 +1501,24 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 	if (error)
 		return error;
 
+	/*
+	 * LOCAL: the wake key comes from a device of its own, the touchscreen
+	 * itself is closed or inhibited while the gesture mode is on. Only the
+	 * FT5x46 family's gesture registers are known.
+	 */
+	if (chip_id == FT_CHIP_ID_FT5X46) {
+		tsdata->input_wake = devm_input_allocate_device(&client->dev);
+		if (!tsdata->input_wake)
+			return -ENOMEM;
+		tsdata->input_wake->name = "FocalTech Touchscreen Wake Gesture";
+		tsdata->input_wake->id.bustype = BUS_I2C;
+		input_set_capability(tsdata->input_wake, EV_KEY, KEY_WAKEUP);
+		error = input_register_device(tsdata->input_wake);
+		if (error)
+			return error;
+		device_set_wakeup_capable(&client->dev, true);
+	}
+
 	edt_ft5x06_ts_prepare_debugfs(tsdata);
 
 	dev_dbg(&client->dev,
@@ -1342,15 +1537,11 @@ static void edt_ft5x06_ts_remove(struct i2c_client *client)
 	edt_ft5x06_ts_teardown_debugfs(tsdata);
 }
 
-static int edt_ft5x06_ts_suspend(struct device *dev)
+static int edt_ft5x06_power_down(struct edt_ft5x06_ts_data *tsdata)
 {
-	struct i2c_client *client = to_i2c_client(dev);
-	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
+	struct device *dev = &tsdata->client->dev;
 	struct gpio_desc *reset_gpio = tsdata->reset_gpio;
 	int ret;
-
-	if (device_may_wakeup(dev))
-		return 0;
 
 	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
 		return 0;
@@ -1385,14 +1576,10 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
 	return 0;
 }
 
-static int edt_ft5x06_ts_resume(struct device *dev)
+static int edt_ft5x06_power_up(struct edt_ft5x06_ts_data *tsdata)
 {
-	struct i2c_client *client = to_i2c_client(dev);
-	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
+	struct device *dev = &tsdata->client->dev;
 	int ret = 0;
-
-	if (device_may_wakeup(dev))
-		return 0;
 
 	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
 		return 0;
@@ -1445,6 +1632,116 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 	}
 
 	return ret;
+}
+
+/* LOCAL: the gesture mode is left by a reset, as in the vendor driver */
+static void edt_ft5x06_leave_gesture(struct edt_ft5x06_ts_data *tsdata)
+{
+	if (tsdata->reset_gpio) {
+		gpiod_set_value_cansleep(tsdata->reset_gpio, 1);
+		msleep(20);
+		gpiod_set_value_cansleep(tsdata->reset_gpio, 0);
+		msleep(300);
+	}
+
+	regmap_write(tsdata->regmap, FT_REG_GESTURE_EN, 0);
+	edt_ft5x06_restore_reg_parameters(tsdata);
+}
+
+/*
+ * LOCAL: the controller sleeps whenever nobody listens (no open handle, or
+ * the device is inhibited) and in system suspend; with double_tap_wake set
+ * it waits for a double tap instead.
+ */
+static int edt_ft5x06_sleep(struct edt_ft5x06_ts_data *tsdata)
+{
+	if (tsdata->sleeping)
+		return 0;
+
+	if (tsdata->dt2w && tsdata->input_wake &&
+	    !edt_ft5x06_enter_gesture(tsdata)) {
+		WRITE_ONCE(tsdata->dozing, true);
+		tsdata->sleeping = true;
+		return 0;
+	}
+
+	tsdata->sleeping = true;
+
+	return edt_ft5x06_power_down(tsdata);
+}
+
+static int edt_ft5x06_wake(struct edt_ft5x06_ts_data *tsdata)
+{
+	int ret;
+
+	if (!tsdata->sleeping)
+		return 0;
+
+	tsdata->sleeping = false;
+
+	if (tsdata->dozing) {
+		/* The interrupt is in use the whole time */
+		disable_irq(tsdata->client->irq);
+		WRITE_ONCE(tsdata->dozing, false);
+		edt_ft5x06_leave_gesture(tsdata);
+		enable_irq(tsdata->client->irq);
+		return 0;
+	}
+
+	ret = edt_ft5x06_power_up(tsdata);
+	if (ret)
+		tsdata->sleeping = true;
+
+	return ret;
+}
+
+static int edt_ft5x06_input_open(struct input_dev *input)
+{
+	return edt_ft5x06_wake(input_get_drvdata(input));
+}
+
+static void edt_ft5x06_input_close(struct input_dev *input)
+{
+	edt_ft5x06_sleep(input_get_drvdata(input));
+}
+
+static int edt_ft5x06_ts_suspend(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
+	int ret;
+
+	/* "wakeup-source": the controller keeps running, any touch wakes */
+	if (device_may_wakeup(dev) && !tsdata->input_wake)
+		return 0;
+
+	guard(mutex)(&tsdata->input->mutex);
+
+	ret = edt_ft5x06_sleep(tsdata);
+	if (!ret && tsdata->dozing && device_may_wakeup(dev))
+		enable_irq_wake(client->irq);
+
+	return ret;
+}
+
+static int edt_ft5x06_ts_resume(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
+
+	if (device_may_wakeup(dev) && !tsdata->input_wake)
+		return 0;
+
+	guard(mutex)(&tsdata->input->mutex);
+
+	if (tsdata->dozing && device_may_wakeup(dev))
+		disable_irq_wake(client->irq);
+
+	/* Stay asleep if nobody listens; opening the device wakes it */
+	if (!input_device_enabled(tsdata->input))
+		return 0;
+
+	return edt_ft5x06_wake(tsdata);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(edt_ft5x06_ts_pm_ops,

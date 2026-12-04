@@ -13,6 +13,12 @@ menuconfig INPUT_MISC
 
 if INPUT_MISC
 
+config INPUT_KEYCOMBO_REBOOT
+	bool "LOCAL: restart on Power + Volume-Down"
+	help
+	  Restarts the system when KEY_POWER and KEY_VOLUMEDOWN are held at
+	  the same time, even when they come from different input devices.
+
 config INPUT_88PM860X_ONKEY
 	tristate "88PM860x ONKEY support"
 	depends on MFD_88PM860X

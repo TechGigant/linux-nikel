@@ -10,6 +10,7 @@
 #include <linux/kernel.h>
 #include <linux/mfd/mt6323/registers.h>
 #include <linux/mfd/mt6331/registers.h>
+#include <linux/mfd/mt6351/registers.h>
 #include <linux/mfd/mt6357/registers.h>
 #include <linux/mfd/mt6358/registers.h>
 #include <linux/mfd/mt6359/registers.h>
@@ -106,6 +107,21 @@ static const struct mtk_pmic_regs mt6357_regs = {
 	.rst_lprst_mask = MTK_PMIC_RST_DU_MASK,
 };
 
+/* Same reset bits as MT6331; separate press and release interrupts */
+static const struct mtk_pmic_regs mt6351_regs = {
+	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
+		MTK_PMIC_KEYS_REGS(MT6351_TOPSTATUS, 0x2,
+				   MT6351_INT_MISC_CON, 0x0,
+				   MTK_PMIC_MT6331_PWRKEY_RST),
+	.keys_regs[MTK_PMIC_HOMEKEY_INDEX] =
+		MTK_PMIC_KEYS_REGS(MT6351_TOPSTATUS, 0x4,
+				   MT6351_INT_MISC_CON, 0x0,
+				   MTK_PMIC_MT6331_HOMEKEY_RST),
+	.pmic_rst_reg = MT6351_TOP_RST_MISC,
+	.rst_lprst_mask = MTK_PMIC_MT6331_RST_DU_MASK,
+	.key_release_irq = true,
+};
+
 static const struct mtk_pmic_regs mt6358_regs = {
 	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
 		MTK_PMIC_KEYS_REGS(MT6358_TOPSTATUS,
@@ -140,6 +156,8 @@ struct mtk_pmic_keys_info {
 	unsigned int keycode;
 	int irq;
 	int irq_r; /* optional: release irq if different */
+	bool pressed; /* last state reported */
+	unsigned long made_up; /* when a press was reported after the fact */
 	bool wakeup:1;
 };
 
@@ -212,6 +230,25 @@ static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
 	key_deb &= info->regs->deb_mask;
 
 	pressed = !key_deb;
+
+	/*
+	 * A short press that wakes the system is over by the time this runs:
+	 * the key reads as released although no press was ever reported.
+	 * Report the press that was missed, or userspace sees nothing.
+	 */
+	if (!pressed && !info->pressed) {
+		/*
+		 * Both edges of that press may still arrive, each reading
+		 * "released"; only the first one stands for the press.
+		 */
+		if (info->made_up &&
+		    time_before(jiffies, info->made_up + msecs_to_jiffies(250)))
+			return IRQ_HANDLED;
+		info->made_up = jiffies ?: 1;
+		input_report_key(info->keys->input_dev, info->keycode, 1);
+		input_sync(info->keys->input_dev);
+	}
+	info->pressed = pressed;
 
 	input_report_key(info->keys->input_dev, info->keycode, pressed);
 	input_sync(info->keys->input_dev);
@@ -307,6 +344,9 @@ static const struct of_device_id of_mtk_pmic_keys_match_tbl[] = {
 	}, {
 		.compatible = "mediatek,mt6331-keys",
 		.data = &mt6331_regs,
+	}, {
+		.compatible = "mediatek,mt6351-keys",
+		.data = &mt6351_regs,
 	}, {
 		.compatible = "mediatek,mt6357-keys",
 		.data = &mt6357_regs,

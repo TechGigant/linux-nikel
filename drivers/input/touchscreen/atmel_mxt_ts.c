@@ -76,6 +76,7 @@
 #define MXT_SPT_CTECONFIG_T46		46
 #define MXT_SPT_DYNAMICCONFIGURATIONCONTAINER_T71 71
 #define MXT_TOUCH_MULTITOUCHSCREEN_T100 100
+#define MXT_PROCI_TOUCHSEQUENCELOGGER_T93 93
 
 /* MXT_GEN_MESSAGE_T5 object */
 #define MXT_RPTID_NOMSG		0xff
@@ -103,6 +104,17 @@ struct t7_config {
 
 #define MXT_POWER_CFG_RUN		0
 #define MXT_POWER_CFG_DEEPSLEEP		1
+
+/*
+ * LOCAL: gesture mode through the T93 touch sequence processor, as the
+ * stock kernel of the Xiaomi Redmi Note 4 (MTK) runs its mXT308U: T93
+ * reports enabled and slower acquisition (idle 75 ms, active 35 ms).
+ */
+#define MXT_T93_CTRL			0
+#define MXT_T93_CTRL_RPTEN		BIT(1)
+#define MXT_T93_DOUBLE_TAP		BIT(1)
+#define MXT_T7_GESTURE_IDLE		75
+#define MXT_T7_GESTURE_ACTIVE		35
 
 /* MXT_TOUCH_MULTI_T9 field */
 #define MXT_T9_CTRL		0
@@ -337,6 +349,7 @@ struct mxt_data {
 	u8 T97_reportid_max;
 	u8 T100_reportid_min;
 	u8 T100_reportid_max;
+	u8 T93_reportid;
 
 	/* for fw update in bootloader */
 	struct completion bl_completion;
@@ -358,6 +371,11 @@ struct mxt_data {
 	u32 wakeup_method;
 
 	struct touchscreen_properties prop;
+
+	/* LOCAL: double tap to wake; protected by the input device's mutex */
+	struct input_dev *input_wake;
+	bool dt2w;
+	bool dozing;
 };
 
 struct mxt_vb2_buffer {
@@ -1023,6 +1041,20 @@ static void mxt_proc_t100_message(struct mxt_data *data, u8 *message)
 	data->update_input = true;
 }
 
+/* LOCAL: a double tap in the gesture mode, see mxt_enter_gesture() */
+static void mxt_proc_t93_messages(struct mxt_data *data, u8 *message)
+{
+	if (!READ_ONCE(data->dozing) || !data->input_wake ||
+	    !(message[1] & MXT_T93_DOUBLE_TAP))
+		return;
+
+	pm_wakeup_event(&data->client->dev, 1000);
+	input_report_key(data->input_wake, KEY_WAKEUP, 1);
+	input_sync(data->input_wake);
+	input_report_key(data->input_wake, KEY_WAKEUP, 0);
+	input_sync(data->input_wake);
+}
+
 static int mxt_proc_message(struct mxt_data *data, u8 *message)
 {
 	u8 report_id = message[0];
@@ -1053,6 +1085,8 @@ static int mxt_proc_message(struct mxt_data *data, u8 *message)
 	} else if (report_id == data->T19_reportid) {
 		mxt_input_button(data, message);
 		data->update_input = true;
+	} else if (data->T93_reportid && report_id == data->T93_reportid) {
+		mxt_proc_t93_messages(data, message);
 	} else {
 		mxt_dump_message(data, message);
 	}
@@ -1721,6 +1755,7 @@ static void mxt_free_object_table(struct mxt_data *data)
 	data->T97_reportid_max = 0;
 	data->T100_reportid_min = 0;
 	data->T100_reportid_max = 0;
+	data->T93_reportid = 0;
 	data->max_reportid = 0;
 }
 
@@ -1814,6 +1849,9 @@ static int mxt_parse_object_table(struct mxt_data *data,
 			data->T100_reportid_max = max_id;
 			/* first two report IDs reserved */
 			data->num_touchids = object->num_report_ids - 2;
+			break;
+		case MXT_PROCI_TOUCHSEQUENCELOGGER_T93:
+			data->T93_reportid = min_id;
 			break;
 		}
 
@@ -2792,6 +2830,26 @@ static int mxt_configure_objects(struct mxt_data *data,
 		dev_warn(dev, "No touch object detected\n");
 	}
 
+	/*
+	 * LOCAL: the wake key comes from a device of its own, the touchscreen
+	 * itself is closed or inhibited while the gesture mode is on.
+	 */
+	if (data->T93_reportid && !data->input_wake) {
+		struct input_dev *input_wake;
+
+		input_wake = devm_input_allocate_device(dev);
+		if (!input_wake)
+			return -ENOMEM;
+		input_wake->name = "Atmel maXTouch Wake Gesture";
+		input_wake->id.bustype = BUS_I2C;
+		input_set_capability(input_wake, EV_KEY, KEY_WAKEUP);
+		error = input_register_device(input_wake);
+		if (error)
+			return error;
+		data->input_wake = input_wake;
+		device_set_wakeup_capable(dev, true);
+	}
+
 	mxt_debug_init(data);
 
 	return 0;
@@ -3052,19 +3110,108 @@ static DEVICE_ATTR(hw_version, S_IRUGO, mxt_hw_version_show, NULL);
 static DEVICE_ATTR(object, S_IRUGO, mxt_object_show, NULL);
 static DEVICE_ATTR(update_fw, S_IWUSR, NULL, mxt_update_fw_store);
 
+/* LOCAL: takes effect the next time the controller is stopped */
+static ssize_t double_tap_wake_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct mxt_data *data = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", data->dt2w);
+}
+
+static ssize_t double_tap_wake_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct mxt_data *data = dev_get_drvdata(dev);
+	bool on;
+	int error;
+
+	error = kstrtobool(buf, &on);
+	if (error)
+		return error;
+
+	if (!data->input_wake)
+		return -ENODEV;
+
+	data->dt2w = on;
+	device_set_wakeup_enable(dev, on);
+
+	return count;
+}
+static DEVICE_ATTR_RW(double_tap_wake);
+
 static struct attribute *mxt_attrs[] = {
 	&dev_attr_fw_version.attr,
 	&dev_attr_hw_version.attr,
 	&dev_attr_object.attr,
 	&dev_attr_update_fw.attr,
+	&dev_attr_double_tap_wake.attr,
 	NULL
 };
 
 ATTRIBUTE_GROUPS(mxt);
 
+/*
+ * LOCAL: instead of deep sleep the controller keeps scanning slowly and
+ * reports a double tap through T93.
+ */
+static int mxt_set_t93_report(struct mxt_data *data, bool on)
+{
+	struct mxt_object *object;
+	u8 ctrl;
+	int error;
+
+	object = mxt_get_object(data, MXT_PROCI_TOUCHSEQUENCELOGGER_T93);
+	if (!object)
+		return -EINVAL;
+
+	error = __mxt_read_reg(data->client,
+			       object->start_address + MXT_T93_CTRL, 1, &ctrl);
+	if (error)
+		return error;
+
+	if (on)
+		ctrl |= MXT_T93_CTRL_RPTEN;
+	else
+		ctrl &= ~MXT_T93_CTRL_RPTEN;
+
+	return mxt_write_reg(data->client,
+			     object->start_address + MXT_T93_CTRL, ctrl);
+}
+
+static int mxt_enter_gesture(struct mxt_data *data)
+{
+	struct t7_config gesture = {
+		.idle = MXT_T7_GESTURE_IDLE,
+		.active = MXT_T7_GESTURE_ACTIVE,
+	};
+	int error;
+
+	error = __mxt_write_reg(data->client, data->T7_address,
+				sizeof(gesture), &gesture);
+	if (error)
+		return error;
+
+	error = mxt_set_t93_report(data, true);
+	if (error) {
+		mxt_set_t7_power_cfg(data, MXT_POWER_CFG_RUN);
+		return error;
+	}
+
+	WRITE_ONCE(data->dozing, true);
+
+	return 0;
+}
+
 static void mxt_start(struct mxt_data *data)
 {
 	mxt_wakeup_toggle(data->client, true, false);
+
+	if (data->dozing) {
+		WRITE_ONCE(data->dozing, false);
+		mxt_set_t93_report(data, false);
+	}
 
 	switch (data->suspend_mode) {
 	case MXT_SUSPEND_T9_CTRL:
@@ -3088,6 +3235,12 @@ static void mxt_start(struct mxt_data *data)
 
 static void mxt_stop(struct mxt_data *data)
 {
+	if (data->dozing)
+		return;
+
+	if (data->dt2w && data->input_wake && !mxt_enter_gesture(data))
+		return;
+
 	switch (data->suspend_mode) {
 	case MXT_SUSPEND_T9_CTRL:
 		/* Touch disable */
@@ -3368,6 +3521,13 @@ static int mxt_suspend(struct device *dev)
 			mxt_stop(data);
 	}
 
+	/* LOCAL: waiting for a double tap, the interrupt stays in use */
+	if (data->dozing) {
+		if (device_may_wakeup(dev))
+			enable_irq_wake(data->irq);
+		return 0;
+	}
+
 	disable_irq(data->irq);
 
 	return 0;
@@ -3382,7 +3542,12 @@ static int mxt_resume(struct device *dev)
 	if (!input_dev)
 		return 0;
 
-	enable_irq(data->irq);
+	if (data->dozing) {
+		if (device_may_wakeup(dev))
+			disable_irq_wake(data->irq);
+	} else {
+		enable_irq(data->irq);
+	}
 
 	scoped_guard(mutex, &input_dev->mutex) {
 		if (input_device_enabled(input_dev))

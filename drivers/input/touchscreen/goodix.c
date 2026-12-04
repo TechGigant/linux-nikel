@@ -513,9 +513,53 @@ static void goodix_ts_work_i2c_poll(struct input_dev *input)
  * @irq: interrupt number.
  * @dev_id: private data pointer.
  */
+/*
+ * LOCAL: gesture ("doze") mode. The controller keeps scanning slowly and
+ * raises its interrupt when it has recognised a gesture; the code is in
+ * GOODIX_REG_GESTURE and has to be cleared. The command goes to two
+ * registers, as the vendor driver sends it.
+ */
+static int goodix_enter_doze(struct goodix_ts_data *ts)
+{
+	int error;
+
+	error = goodix_i2c_write_u8(ts->client, GOODIX_REG_COMMAND_CHECK,
+				    GOODIX_CMD_DOZE);
+	if (error)
+		return error;
+
+	return goodix_i2c_write_u8(ts->client, GOODIX_REG_COMMAND,
+				   GOODIX_CMD_DOZE);
+}
+
+static void goodix_doze_event(struct goodix_ts_data *ts)
+{
+	u8 gesture = 0;
+	int error;
+
+	/* Right after a system resume the bus may not answer yet: wake anyway */
+	error = goodix_i2c_read(ts->client, GOODIX_REG_GESTURE, &gesture, 1);
+	if (error ||
+	    (gesture & GOODIX_GESTURE_DOUBLE_TAP) == GOODIX_GESTURE_DOUBLE_TAP) {
+		pm_wakeup_event(&ts->client->dev, 1000);
+		input_report_key(ts->input_wake, KEY_WAKEUP, 1);
+		input_sync(ts->input_wake);
+		input_report_key(ts->input_wake, KEY_WAKEUP, 0);
+		input_sync(ts->input_wake);
+	}
+
+	goodix_i2c_write_u8(ts->client, GOODIX_REG_GESTURE, 0);
+	goodix_enter_doze(ts);
+}
+
 static irqreturn_t goodix_ts_irq_handler(int irq, void *dev_id)
 {
 	struct goodix_ts_data *ts = dev_id;
+
+	if (ts->dozing) {
+		goodix_doze_event(ts);
+		return IRQ_HANDLED;
+	}
 
 	goodix_process_events(ts);
 	goodix_i2c_write_u8(ts->client, GOODIX_READ_COOR_ADDR, 0);
@@ -1119,6 +1163,23 @@ static int goodix_i2c_test(struct i2c_client *client)
 	return error;
 }
 
+static int goodix_sleep(struct goodix_ts_data *ts);
+static int goodix_wake(struct goodix_ts_data *ts);
+
+/*
+ * LOCAL: the controller sleeps whenever nobody listens: no open handle, or
+ * the device is inhibited (the shell does that while the screen is off).
+ */
+static int goodix_input_open(struct input_dev *input)
+{
+	return goodix_wake(input_get_drvdata(input));
+}
+
+static void goodix_input_close(struct input_dev *input)
+{
+	goodix_sleep(input_get_drvdata(input));
+}
+
 /**
  * goodix_configure_dev - Finish device initialization
  *
@@ -1131,6 +1192,8 @@ static int goodix_i2c_test(struct i2c_client *client)
  */
 static int goodix_configure_dev(struct goodix_ts_data *ts)
 {
+	u32 keycodes[GOODIX_MAX_KEYS];
+	int n_keycodes;
 	int error;
 	int i;
 
@@ -1144,6 +1207,8 @@ static int goodix_configure_dev(struct goodix_ts_data *ts)
 	}
 
 	ts->input_dev->name = "Goodix Capacitive TouchScreen";
+	ts->input_dev->open = goodix_input_open;
+	ts->input_dev->close = goodix_input_close;
 	ts->input_dev->phys = "input/ts";
 	ts->input_dev->id.bustype = BUS_I2C;
 	ts->input_dev->id.vendor = 0x0416;
@@ -1155,12 +1220,25 @@ static int goodix_configure_dev(struct goodix_ts_data *ts)
 	ts->input_dev->keycodesize = sizeof(ts->keymap[0]);
 	ts->input_dev->keycodemax = GOODIX_MAX_KEYS;
 
+	n_keycodes = device_property_count_u32(&ts->client->dev,
+					       "linux,keycodes");
+	if (n_keycodes > GOODIX_MAX_KEYS)
+		n_keycodes = GOODIX_MAX_KEYS;
+	if (n_keycodes > 0 &&
+	    device_property_read_u32_array(&ts->client->dev, "linux,keycodes",
+					   keycodes, n_keycodes))
+		n_keycodes = 0;
+
 	/* Capacitive Windows/Home button on some devices */
 	for (i = 0; i < GOODIX_MAX_KEYS; ++i) {
 		if (i == 0)
 			ts->keymap[i] = KEY_LEFTMETA;
 		else
 			ts->keymap[i] = KEY_F1 + (i - 1);
+
+		/* Optional key codes from the firmware node, in key order */
+		if (i < n_keycodes)
+			ts->keymap[i] = keycodes[i];
 
 		input_set_capability(ts->input_dev, EV_KEY, ts->keymap[i]);
 	}
@@ -1239,6 +1317,22 @@ retry_read_config:
 			"Failed to register input device: %d", error);
 		return error;
 	}
+
+	/*
+	 * LOCAL: the wake key comes from a device of its own, the touchscreen
+	 * itself is closed or inhibited while the gesture mode is on.
+	 */
+	ts->input_wake = devm_input_allocate_device(&ts->client->dev);
+	if (!ts->input_wake)
+		return -ENOMEM;
+	ts->input_wake->name = "Goodix Touchscreen Wake Gesture";
+	ts->input_wake->id.bustype = BUS_I2C;
+	input_set_capability(ts->input_wake, EV_KEY, KEY_WAKEUP);
+	error = input_register_device(ts->input_wake);
+	if (error)
+		return error;
+	device_set_wakeup_capable(&ts->client->dev, true);
+
 
 	/*
 	 * Create the input_pen device before goodix_request_irq() calls
@@ -1425,19 +1519,31 @@ static void goodix_ts_remove(struct i2c_client *client)
 		wait_for_completion(&ts->firmware_loading_complete);
 }
 
-static int goodix_suspend(struct device *dev)
+static int goodix_sleep(struct goodix_ts_data *ts)
 {
-	struct i2c_client *client = to_i2c_client(dev);
-	struct goodix_ts_data *ts = i2c_get_clientdata(client);
 	int error;
+
+	if (ts->sleeping)
+		return 0;
 
 	if (ts->load_cfg_from_disk)
 		wait_for_completion(&ts->firmware_loading_complete);
+
+	ts->sleeping = true;
 
 	/* We need gpio pins to suspend/resume */
 	if (ts->irq_pin_access_method == IRQ_PIN_ACCESS_NONE) {
 		goodix_disable_irq(ts);
 		return 0;
+	}
+
+	/* Waiting for a double tap instead: the interrupt stays in use */
+	if (ts->dt2w && ts->input_wake && ts->client->irq) {
+		ts->dozing = true;
+		error = goodix_enter_doze(ts);
+		if (!error)
+			return 0;
+		ts->dozing = false;
 	}
 
 	/* Free IRQ as IRQ pin is used as output in the suspend sequence */
@@ -1450,6 +1556,7 @@ static int goodix_suspend(struct device *dev)
 	error = goodix_irq_direction_output(ts, 0);
 	if (error) {
 		goodix_request_irq(ts);
+		ts->sleeping = false;
 		return error;
 	}
 
@@ -1460,6 +1567,7 @@ static int goodix_suspend(struct device *dev)
 	if (error) {
 		goodix_irq_direction_input(ts);
 		goodix_request_irq(ts);
+		ts->sleeping = false;
 		return -EAGAIN;
 	}
 
@@ -1472,16 +1580,32 @@ static int goodix_suspend(struct device *dev)
 	return 0;
 }
 
-static int goodix_resume(struct device *dev)
+static int goodix_wake(struct goodix_ts_data *ts)
 {
-	struct i2c_client *client = to_i2c_client(dev);
-	struct goodix_ts_data *ts = i2c_get_clientdata(client);
-	u8 config_ver;
-	int error;
+	struct device *dev = &ts->client->dev;
+	bool was_dozing = false;
+	u8 config_ver = 0;
+	int error = 0;
+
+	if (!ts->sleeping)
+		return 0;
+
+	ts->sleeping = false;
 
 	if (ts->irq_pin_access_method == IRQ_PIN_ACCESS_NONE) {
 		goodix_enable_irq(ts);
 		return 0;
+	}
+
+	/*
+	 * In the gesture mode the controller does not answer on the bus; a
+	 * reset takes it out, as in the vendor driver.
+	 */
+	if (ts->dozing) {
+		goodix_free_irq(ts);
+		ts->dozing = false;
+		was_dozing = true;
+		goto reset;
 	}
 
 	/*
@@ -1504,7 +1628,8 @@ static int goodix_resume(struct device *dev)
 		dev_info(dev, "Config version mismatch %d != %d, resetting controller\n",
 			 config_ver, ts->config[0]);
 
-	if (error != 0 || config_ver != ts->config[0]) {
+reset:
+	if (error != 0 || config_ver != ts->config[0] || was_dozing) {
 		error = goodix_reset(ts);
 		if (error)
 			return error;
@@ -1521,7 +1646,72 @@ static int goodix_resume(struct device *dev)
 	return 0;
 }
 
+static int goodix_suspend(struct device *dev)
+{
+	struct goodix_ts_data *ts = i2c_get_clientdata(to_i2c_client(dev));
+
+	int error;
+
+	guard(mutex)(&ts->input_dev->mutex);
+
+	error = goodix_sleep(ts);
+	if (!error && ts->dozing && device_may_wakeup(dev))
+		enable_irq_wake(ts->client->irq);
+
+	return error;
+}
+
+static int goodix_resume(struct device *dev)
+{
+	struct goodix_ts_data *ts = i2c_get_clientdata(to_i2c_client(dev));
+
+	guard(mutex)(&ts->input_dev->mutex);
+
+	if (ts->dozing && device_may_wakeup(dev))
+		disable_irq_wake(ts->client->irq);
+
+	/* Stay asleep if nobody listens; opening the device wakes it */
+	if (!input_device_enabled(ts->input_dev))
+		return 0;
+
+	return goodix_wake(ts);
+}
+
 static DEFINE_SIMPLE_DEV_PM_OPS(goodix_pm_ops, goodix_suspend, goodix_resume);
+
+/* LOCAL: takes effect the next time the controller is put to sleep */
+static ssize_t double_tap_wake_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct goodix_ts_data *ts = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", ts->dt2w);
+}
+
+static ssize_t double_tap_wake_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct goodix_ts_data *ts = dev_get_drvdata(dev);
+	bool on;
+	int error;
+
+	error = kstrtobool(buf, &on);
+	if (error)
+		return error;
+
+	ts->dt2w = on;
+	device_set_wakeup_enable(dev, on);
+
+	return count;
+}
+static DEVICE_ATTR_RW(double_tap_wake);
+
+static struct attribute *goodix_attrs[] = {
+	&dev_attr_double_tap_wake.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(goodix);
 
 static const struct i2c_device_id goodix_ts_id[] = {
 	{ .name = "GDIX1001:00" },
@@ -1570,6 +1760,7 @@ static struct i2c_driver goodix_ts_driver = {
 		.acpi_match_table = ACPI_PTR(goodix_acpi_match),
 		.of_match_table = of_match_ptr(goodix_of_match),
 		.pm = pm_sleep_ptr(&goodix_pm_ops),
+		.dev_groups = goodix_groups,
 	},
 };
 module_i2c_driver(goodix_ts_driver);
