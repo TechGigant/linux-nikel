@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_MT6797_SENINF
+	tristate "MediaTek MT6797 camera interface (LOCAL)"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on COMMON_CLK && PM
+	depends on VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_FWNODE
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Raw capture from MIPI CSI-2 camera sensors on the MediaTek MT6797:
+	  sensor interface (SENINF), analogue receivers and the CAMSV capture
+	  block, without the image signal processor. The driver also provides
+	  the master clocks of the sensors.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called mt6797-seninf.

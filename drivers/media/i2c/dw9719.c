@@ -45,6 +45,12 @@
 #define DW9719_INFO			CCI_REG8(0)
 #define DW9719_ID			0xF1
 #define DW9761_ID			0xF4
+/*
+ * LOCAL: on the rear camera of the Xiaomi Redmi Note 4 (MT6797), at 0x0c;
+ * the firmware calls its driver "DW9718AF" and only ever writes the current
+ * register. Registers 6 and 7 read 0x01 and 0x20 after power-up.
+ */
+#define DW97XX_F9_ID			0xF9
 
 #define DW9719_CONTROL			CCI_REG8(2)
 #define DW9719_STANDBY			0x00
@@ -79,6 +85,7 @@ enum dw9719_model {
 	DW9719,
 	DW9761,
 	DW9800K,
+	DW97XX_F9,
 };
 
 struct dw9719_device {
@@ -149,8 +156,10 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
 		}
 
 		ret = cci_read(dw9719->regmap, DW9719_INFO, &val, NULL);
-		if (ret < 0)
+		if (ret < 0) {
+			regulator_disable(dw9719->regulator);
 			return ret;
+		}
 
 		switch (val) {
 		case DW9719_ID:
@@ -165,9 +174,13 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
 			dw9719->sac_mode = DW9761_DEFAULT_SAC;
 			dw9719->vcm_freq = DW9761_DEFAULT_VCM_FREQ;
 			break;
+		case DW97XX_F9_ID:
+			dw9719->model = DW97XX_F9;
+			break;
 		default:
 			dev_err(dw9719->dev,
 				"Error unknown device id 0x%02llx\n", val);
+			regulator_disable(dw9719->regulator);
 			return -ENXIO;
 		}
 
@@ -188,6 +201,9 @@ props:
 	}
 
 	switch (dw9719->model) {
+	case DW97XX_F9:
+		/* Left at its power-up settings, as the firmware does */
+		break;
 	case DW9800K:
 		cci_write(dw9719->regmap, DW9719_CONTROL, DW9719_ENABLE_RINGING, &ret);
 		cci_write(dw9719->regmap, DW9719_MODE,

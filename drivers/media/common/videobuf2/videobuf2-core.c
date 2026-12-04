@@ -826,12 +826,13 @@ static void set_queue_coherency(struct vb2_queue *q, bool non_coherent_mem)
 
 	if (!vb2_queue_allows_cache_hints(q))
 		return;
-	q->non_coherent_mem = non_coherent_mem;
+	/* LOCAL: a driver can ask for non-coherent memory for every user */
+	q->non_coherent_mem = non_coherent_mem || q->prefer_non_coherent_mem;
 }
 
 static bool verify_coherency_flags(struct vb2_queue *q, bool non_coherent_mem)
 {
-	if (non_coherent_mem != q->non_coherent_mem) {
+	if ((non_coherent_mem || q->prefer_non_coherent_mem) != q->non_coherent_mem) {
 		dprintk(q, 1, "memory coherency model mismatch\n");
 		return false;
 	}

@@ -510,6 +510,11 @@ struct vb2_buf_ops {
  *		->finish().
  * @non_coherent_mem: when set queue will attempt to allocate buffers using
  *		non-coherent memory.
+ * @prefer_non_coherent_mem: LOCAL: set by a driver whose buffers are read by
+ *		userspace on a device that is not DMA-coherent: non-coherent
+ *		(cached) memory is then used whether or not userspace asks
+ *		for it with V4L2_MEMORY_FLAG_NON_COHERENT. Needs
+ *		@allow_cache_hints.
  * @lock:	pointer to a mutex that protects the &struct vb2_queue. The
  *		driver must set this to a mutex to let the v4l2 core serialize
  *		the queuing ioctls. This lock is used when waiting for a new
@@ -614,6 +619,7 @@ struct vb2_queue {
 	unsigned int			uses_requests:1;
 	unsigned int			allow_cache_hints:1;
 	unsigned int			non_coherent_mem:1;
+	unsigned int			prefer_non_coherent_mem:1;
 
 	struct mutex			*lock;
 	void				*owner;
