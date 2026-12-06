@@ -83,10 +83,12 @@
 	};
 
 	/*
-	 * Vendor tables for this chip grade ("M"), voltages before any
-	 * per-chip lowering. Each CPU operating point names the CCI point
-	 * the vendor pairs it with. Left out because they need a PLL
-	 * post-divider the vendor never uses: LL 221 MHz, CCI 234 and 169 MHz.
+	 * Vendor tables for the lowest chip grade ("L", CPU_LEVEL_3),
+	 * voltages before any per-chip lowering. Each CPU operating point
+	 * names the CCI point the vendor pairs it with. Left out because
+	 * they need a PLL post-divider the vendor never uses: LL 221 MHz,
+	 * CCI 234 and 169 MHz. The vendor L-cluster table lists 1092 MHz
+	 * twice (at 1000 and 1020 mV); the higher-voltage entry is kept.
 	 */
 	cluster0_opp: opp-table-ll {
 		compatible = "operating-points-v2";
@@ -95,91 +97,91 @@
 		opp-338000000 {
 			opp-hz = /bits/ 64 <338000000>;
 			opp-microvolt = <800000>;
-			required-opps = <&cci_opp_286000>;
+			required-opps = <&cci_opp_273000>;
 		};
 
 		opp-416000000 {
 			opp-hz = /bits/ 64 <416000000>;
 			opp-microvolt = <830000>;
-			required-opps = <&cci_opp_286000>;
+			required-opps = <&cci_opp_273000>;
 		};
 
 		opp-481000000 {
 			opp-hz = /bits/ 64 <481000000>;
 			opp-microvolt = <850000>;
-			required-opps = <&cci_opp_325000>;
+			required-opps = <&cci_opp_312000>;
 		};
 
 		opp-559000000 {
 			opp-hz = /bits/ 64 <559000000>;
 			opp-microvolt = <880000>;
-			required-opps = <&cci_opp_377000>;
+			required-opps = <&cci_opp_338000>;
 		};
 
 		opp-624000000 {
 			opp-hz = /bits/ 64 <624000000>;
 			opp-microvolt = <900000>;
-			required-opps = <&cci_opp_416000>;
+			required-opps = <&cci_opp_377000>;
 		};
 
 		opp-715000000 {
 			opp-hz = /bits/ 64 <715000000>;
 			opp-microvolt = <940000>;
-			required-opps = <&cci_opp_481000>;
+			required-opps = <&cci_opp_429000>;
 		};
 
 		opp-806000000 {
 			opp-hz = /bits/ 64 <806000000>;
 			opp-microvolt = <970000>;
-			required-opps = <&cci_opp_533000>;
+			required-opps = <&cci_opp_468000>;
 		};
 
 		opp-897000000 {
 			opp-hz = /bits/ 64 <897000000>;
 			opp-microvolt = <1000000>;
-			required-opps = <&cci_opp_611000>;
+			required-opps = <&cci_opp_520000>;
 		};
 
 		opp-949000000 {
 			opp-hz = /bits/ 64 <949000000>;
 			opp-microvolt = <1020000>;
-			required-opps = <&cci_opp_637000>;
+			required-opps = <&cci_opp_546000>;
 		};
 
 		opp-1092000000 {
 			opp-hz = /bits/ 64 <1092000000>;
 			opp-microvolt = <1070000>;
-			required-opps = <&cci_opp_715000>;
+			required-opps = <&cci_opp_611000>;
 		};
 
 		opp-1118000000 {
 			opp-hz = /bits/ 64 <1118000000>;
 			opp-microvolt = <1090000>;
-			required-opps = <&cci_opp_754000>;
+			required-opps = <&cci_opp_637000>;
 		};
 
 		opp-1222000000 {
 			opp-hz = /bits/ 64 <1222000000>;
 			opp-microvolt = <1130000>;
-			required-opps = <&cci_opp_819000>;
+			required-opps = <&cci_opp_689000>;
 		};
 
 		opp-1287000000 {
 			opp-hz = /bits/ 64 <1287000000>;
 			opp-microvolt = <1150000>;
-			required-opps = <&cci_opp_858000>;
+			required-opps = <&cci_opp_728000>;
 		};
 
 		opp-1339000000 {
 			opp-hz = /bits/ 64 <1339000000>;
 			opp-microvolt = <1180000>;
-			required-opps = <&cci_opp_884000>;
+			required-opps = <&cci_opp_767000>;
 		};
 
 		opp-1391000000 {
 			opp-hz = /bits/ 64 <1391000000>;
 			opp-microvolt = <1200000>;
-			required-opps = <&cci_opp_923000>;
+			required-opps = <&cci_opp_806000>;
 		};
 	};
 
@@ -190,97 +192,91 @@
 		opp-325000000 {
 			opp-hz = /bits/ 64 <325000000>;
 			opp-microvolt = <780000>;
-			required-opps = <&cci_opp_286000>;
+			required-opps = <&cci_opp_273000>;
 		};
 
 		opp-468000000 {
 			opp-hz = /bits/ 64 <468000000>;
 			opp-microvolt = <800000>;
-			required-opps = <&cci_opp_286000>;
+			required-opps = <&cci_opp_273000>;
 		};
 
-		opp-559000000 {
-			opp-hz = /bits/ 64 <559000000>;
+		opp-546000000 {
+			opp-hz = /bits/ 64 <546000000>;
 			opp-microvolt = <830000>;
-			required-opps = <&cci_opp_286000>;
+			required-opps = <&cci_opp_273000>;
 		};
 
-		opp-650000000 {
-			opp-hz = /bits/ 64 <650000000>;
+		opp-611000000 {
+			opp-hz = /bits/ 64 <611000000>;
 			opp-microvolt = <850000>;
-			required-opps = <&cci_opp_325000>;
+			required-opps = <&cci_opp_312000>;
 		};
 
-		opp-741000000 {
-			opp-hz = /bits/ 64 <741000000>;
+		opp-689000000 {
+			opp-hz = /bits/ 64 <689000000>;
 			opp-microvolt = <880000>;
+			required-opps = <&cci_opp_338000>;
+		};
+
+		opp-754000000 {
+			opp-hz = /bits/ 64 <754000000>;
+			opp-microvolt = <900000>;
 			required-opps = <&cci_opp_377000>;
 		};
 
-		opp-832000000 {
-			opp-hz = /bits/ 64 <832000000>;
-			opp-microvolt = <900000>;
-			required-opps = <&cci_opp_416000>;
+		opp-845000000 {
+			opp-hz = /bits/ 64 <845000000>;
+			opp-microvolt = <940000>;
+			required-opps = <&cci_opp_429000>;
 		};
 
-		opp-949000000 {
-			opp-hz = /bits/ 64 <949000000>;
-			opp-microvolt = <940000>;
-			required-opps = <&cci_opp_481000>;
+		opp-936000000 {
+			opp-hz = /bits/ 64 <936000000>;
+			opp-microvolt = <970000>;
+			required-opps = <&cci_opp_468000>;
 		};
 
 		opp-1092000000 {
 			opp-hz = /bits/ 64 <1092000000>;
-			opp-microvolt = <970000>;
-			required-opps = <&cci_opp_533000>;
+			opp-microvolt = <1020000>;
+			required-opps = <&cci_opp_546000>;
 		};
 
 		opp-1209000000 {
 			opp-hz = /bits/ 64 <1209000000>;
-			opp-microvolt = <1000000>;
+			opp-microvolt = <1070000>;
 			required-opps = <&cci_opp_611000>;
 		};
 
 		opp-1274000000 {
 			opp-hz = /bits/ 64 <1274000000>;
-			opp-microvolt = <1020000>;
+			opp-microvolt = <1090000>;
 			required-opps = <&cci_opp_637000>;
 		};
 
-		opp-1417000000 {
-			opp-hz = /bits/ 64 <1417000000>;
-			opp-microvolt = <1070000>;
-			required-opps = <&cci_opp_715000>;
-		};
-
-		opp-1495000000 {
-			opp-hz = /bits/ 64 <1495000000>;
-			opp-microvolt = <1090000>;
-			required-opps = <&cci_opp_754000>;
-		};
-
-		opp-1625000000 {
-			opp-hz = /bits/ 64 <1625000000>;
+		opp-1378000000 {
+			opp-hz = /bits/ 64 <1378000000>;
 			opp-microvolt = <1130000>;
-			required-opps = <&cci_opp_819000>;
+			required-opps = <&cci_opp_689000>;
 		};
 
-		opp-1703000000 {
-			opp-hz = /bits/ 64 <1703000000>;
+		opp-1456000000 {
+			opp-hz = /bits/ 64 <1456000000>;
 			opp-microvolt = <1150000>;
-			required-opps = <&cci_opp_858000>;
+			required-opps = <&cci_opp_728000>;
 		};
 
-		opp-1781000000 {
-			opp-hz = /bits/ 64 <1781000000>;
+		opp-1534000000 {
+			opp-hz = /bits/ 64 <1534000000>;
 			opp-microvolt = <1180000>;
-			required-opps = <&cci_opp_884000>;
+			required-opps = <&cci_opp_767000>;
 		};
 
-		opp-1846000000 {
-			opp-hz = /bits/ 64 <1846000000>;
+		opp-1599000000 {
+			opp-hz = /bits/ 64 <1599000000>;
 			opp-microvolt = <1200000>;
-			required-opps = <&cci_opp_923000>;
+			required-opps = <&cci_opp_806000>;
 		};
 	};
 
@@ -288,73 +284,73 @@
 		compatible = "operating-points-v2";
 		opp-shared;
 
-		cci_opp_286000: opp-286000000 {
-			opp-hz = /bits/ 64 <286000000>;
+		cci_opp_273000: opp-273000000 {
+			opp-hz = /bits/ 64 <273000000>;
 			opp-microvolt = <830000>;
 		};
 
-		cci_opp_325000: opp-325000000 {
-			opp-hz = /bits/ 64 <325000000>;
+		cci_opp_312000: opp-312000000 {
+			opp-hz = /bits/ 64 <312000000>;
 			opp-microvolt = <850000>;
+		};
+
+		cci_opp_338000: opp-338000000 {
+			opp-hz = /bits/ 64 <338000000>;
+			opp-microvolt = <880000>;
 		};
 
 		cci_opp_377000: opp-377000000 {
 			opp-hz = /bits/ 64 <377000000>;
-			opp-microvolt = <880000>;
-		};
-
-		cci_opp_416000: opp-416000000 {
-			opp-hz = /bits/ 64 <416000000>;
 			opp-microvolt = <900000>;
 		};
 
-		cci_opp_481000: opp-481000000 {
-			opp-hz = /bits/ 64 <481000000>;
+		cci_opp_429000: opp-429000000 {
+			opp-hz = /bits/ 64 <429000000>;
 			opp-microvolt = <940000>;
 		};
 
-		cci_opp_533000: opp-533000000 {
-			opp-hz = /bits/ 64 <533000000>;
+		cci_opp_468000: opp-468000000 {
+			opp-hz = /bits/ 64 <468000000>;
 			opp-microvolt = <970000>;
+		};
+
+		cci_opp_520000: opp-520000000 {
+			opp-hz = /bits/ 64 <520000000>;
+			opp-microvolt = <1000000>;
+		};
+
+		cci_opp_546000: opp-546000000 {
+			opp-hz = /bits/ 64 <546000000>;
+			opp-microvolt = <1020000>;
 		};
 
 		cci_opp_611000: opp-611000000 {
 			opp-hz = /bits/ 64 <611000000>;
-			opp-microvolt = <1000000>;
+			opp-microvolt = <1070000>;
 		};
 
 		cci_opp_637000: opp-637000000 {
 			opp-hz = /bits/ 64 <637000000>;
-			opp-microvolt = <1020000>;
-		};
-
-		cci_opp_715000: opp-715000000 {
-			opp-hz = /bits/ 64 <715000000>;
-			opp-microvolt = <1070000>;
-		};
-
-		cci_opp_754000: opp-754000000 {
-			opp-hz = /bits/ 64 <754000000>;
 			opp-microvolt = <1090000>;
 		};
 
-		cci_opp_819000: opp-819000000 {
-			opp-hz = /bits/ 64 <819000000>;
+		cci_opp_689000: opp-689000000 {
+			opp-hz = /bits/ 64 <689000000>;
 			opp-microvolt = <1130000>;
 		};
 
-		cci_opp_858000: opp-858000000 {
-			opp-hz = /bits/ 64 <858000000>;
+		cci_opp_728000: opp-728000000 {
+			opp-hz = /bits/ 64 <728000000>;
 			opp-microvolt = <1150000>;
 		};
 
-		cci_opp_884000: opp-884000000 {
-			opp-hz = /bits/ 64 <884000000>;
+		cci_opp_767000: opp-767000000 {
+			opp-hz = /bits/ 64 <767000000>;
 			opp-microvolt = <1180000>;
 		};
 
-		cci_opp_923000: opp-923000000 {
-			opp-hz = /bits/ 64 <923000000>;
+		cci_opp_806000: opp-806000000 {
+			opp-hz = /bits/ 64 <806000000>;
 			opp-microvolt = <1200000>;
 		};
 	};
@@ -366,11 +362,12 @@
 	 * changes with the GPU parked on a different clock.
 	 */
 	/*
-	 * Cortex-A72 pair. Vendor table for this chip ("M" level), in whole MHz
-	 * as the firmware's PLL call takes them, with 750 MHz (where the
-	 * firmware starts the PLL at every cluster power-on) in place of 741.
-	 * Nothing below 1.0 V: that is the voltage the cluster must find when
-	 * it is powered, whatever was last asked for.
+	 * Cortex-A72 pair. Vendor table for the lowest chip grade ("L",
+	 * CPU_LEVEL_3), in whole MHz as the firmware's PLL call takes them,
+	 * with 750 MHz (where the firmware starts the PLL at every cluster
+	 * power-on) in place of 702. Nothing below 1.0 V: that is the voltage
+	 * the cluster must find when it is powered, whatever was last asked
+	 * for.
 	 */
 	cluster2_opp: opp-table-cluster2 {
 		compatible = "operating-points-v2";
@@ -378,6 +375,11 @@
 
 		opp-304000000 {
 			opp-hz = /bits/ 64 <304000000>;
+			opp-microvolt = <1000000>;
+		};
+
+		opp-507000000 {
+			opp-hz = /bits/ 64 <507000000>;
 			opp-microvolt = <1000000>;
 		};
 
@@ -391,68 +393,63 @@
 			opp-microvolt = <1000000>;
 		};
 
+		opp-793000000 {
+			opp-hz = /bits/ 64 <793000000>;
+			opp-microvolt = <1000000>;
+		};
+
 		opp-897000000 {
 			opp-hz = /bits/ 64 <897000000>;
 			opp-microvolt = <1000000>;
 		};
 
-		opp-1001000000 {
-			opp-hz = /bits/ 64 <1001000000>;
+		opp-949000000 {
+			opp-hz = /bits/ 64 <949000000>;
 			opp-microvolt = <1000000>;
 		};
 
-		opp-1118000000 {
-			opp-hz = /bits/ 64 <1118000000>;
+		opp-1092000000 {
+			opp-hz = /bits/ 64 <1092000000>;
 			opp-microvolt = <1000000>;
 		};
 
-		opp-1222000000 {
-			opp-hz = /bits/ 64 <1222000000>;
-			opp-microvolt = <1000000>;
+		opp-1261000000 {
+			opp-hz = /bits/ 64 <1261000000>;
+			opp-microvolt = <1050000>;
 		};
 
 		opp-1339000000 {
 			opp-hz = /bits/ 64 <1339000000>;
-			opp-microvolt = <1000000>;
+			opp-microvolt = <1070000>;
 		};
 
 		opp-1495000000 {
 			opp-hz = /bits/ 64 <1495000000>;
-			opp-microvolt = <1050000>;
-		};
-
-		opp-1586000000 {
-			opp-hz = /bits/ 64 <1586000000>;
-			opp-microvolt = <1070000>;
-		};
-
-		opp-1768000000 {
-			opp-hz = /bits/ 64 <1768000000>;
 			opp-microvolt = <1110000>;
 		};
 
-		opp-1859000000 {
-			opp-hz = /bits/ 64 <1859000000>;
+		opp-1573000000 {
+			opp-hz = /bits/ 64 <1573000000>;
 			opp-microvolt = <1130000>;
 		};
 
-		opp-1898000000 {
-			opp-hz = /bits/ 64 <1898000000>;
+		opp-1625000000 {
+			opp-hz = /bits/ 64 <1625000000>;
 			opp-microvolt = <1140000>;
 		};
 
-		opp-1963000000 {
-			opp-hz = /bits/ 64 <1963000000>;
+		opp-1690000000 {
+			opp-hz = /bits/ 64 <1690000000>;
 			opp-microvolt = <1160000>;
 		};
 
-		opp-1989000000 {
-			opp-hz = /bits/ 64 <1989000000>;
+		opp-1729000000 {
+			opp-hz = /bits/ 64 <1729000000>;
 			opp-microvolt = <1170000>;
 		};
 
-		opp-2106000000 {
-			opp-hz = /bits/ 64 <2106000000>;
+		opp-1794000000 {
+			opp-hz = /bits/ 64 <1794000000>;
 			opp-microvolt = <1200000>;
 		};
 	};
